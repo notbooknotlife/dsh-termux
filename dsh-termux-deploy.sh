@@ -326,7 +326,11 @@ ensure_sharp_wasm(){
 }
 
 #------ dsh 启动包装器(--expose-internals) ------
+# 0.3.0 的 HMR 优先用 --expose-internals；不带该 flag 时会退回原生插件
+# node-addon-require-builtin，而 Android/Termux 没有对应预编译产物。
+# npm 自带的 bin 链接不带该 flag，所以用包装器覆盖 $PREFIX/bin/dsh。
 install_launcher(){
+  [ -f "$D/lib/bin.js" ] || { err "找不到 $D/lib/bin.js，DSH 安装不完整"; return 1; }
   info "安装 dsh 启动包装器(--expose-internals) ..."
   rm -f "$DSH_BIN"
   printf '#!%s/bin/sh\nexec node --expose-internals %s/lib/bin.js "$@"\n' "$PREFIX" "$D" > "$DSH_BIN"
@@ -383,59 +387,21 @@ install_mobile(){
 }
 
 # ============ dsh 菜单集成(dshmenu.sh + dshrc.sh + .bashrc) ============
-# 目的：让 \`dsh\`(无参数)弹出交互菜单；\`dsh 参数\`仍走原生 dsh。
-# 资源放 $MENU_DIR(=~/.dsh)，并往 ~/.bashrc 加入 source（幂等，不重复添加）。
+# 让 `dsh`(无参数)弹出交互菜单；`dsh 参数`仍走原生 dsh。
+# 菜单脚本来自仓库 dshmenu.sh / dshrc.sh（单一来源），不再在安装器里内嵌副本。
 install_shellmenu(){
   mkdir -p "$MENU_DIR"
   info "配置 dsh 控制菜单(dshmenu.sh / dshrc.sh) ..."
-  # 从仓库复制或 GitHub 下载 dshmenu.sh
-  if [ -f "$SCRIPT_DIR/dshmenu.sh" ]; then
-    cp -f "$SCRIPT_DIR/dshmenu.sh" "$MENU_DIR/dshmenu.sh" 2>/dev/null || true
-  else
-    curl -fsSL --max-time 20 "$RAW_BASE/dshmenu.sh" -o "$MENU_DIR/dshmenu.sh" 2>/dev/null || true
-  fi
-  if [ -f "$SCRIPT_DIR/dshrc.sh" ]; then
-    cp -f "$SCRIPT_DIR/dshrc.sh" "$MENU_DIR/dshrc.sh" 2>/dev/null || true
-  else
-    curl -fsSL --max-time 20 "$RAW_BASE/dshrc.sh" -o "$MENU_DIR/dshrc.sh" 2>/dev/null || true
-  fi
-  # 直接覆盖 dshrc.sh 为"指向 ~/.dsh"的版本（不依赖 clone 路径、不靠 sed）
-  # 用带引号 heredoc(<<'DHEOF')，内容原样写入，无转义歧义。
-  cat > "$MENU_DIR/dshrc.sh" <<'DHEOF'
-# dsh shell 集成——由 dsh-termux-deploy.sh 生成
-# 让 `dsh`(无参数)弹出交互菜单；`dsh 参数`仍走原生 dsh。
-DSH_PROJECT_DIR="${DSH_PROJECT_DIR:-$HOME/.dsh}"
-DSH_MENU_PATH="$DSH_PROJECT_DIR/dshmenu.sh"
-function dsh {
-  if [ $# -eq 0 ]; then
-    if [ -f "$DSH_MENU_PATH" ]; then
-      bash "$DSH_MENU_PATH"
+  local f
+  for f in dshmenu.sh dshrc.sh; do
+    if [ -f "$SCRIPT_DIR/$f" ]; then
+      cp -f "$SCRIPT_DIR/$f" "$MENU_DIR/$f" 2>/dev/null || warn "复制 $f 失败"
     else
-      echo "[dsh] 未找到菜单脚本: $DSH_MENU_PATH"
-      command dsh "$@"
+      curl -fsSL --max-time 20 "$RAW_BASE/$f" -o "$MENU_DIR/$f" 2>/dev/null || warn "下载 $f 失败"
     fi
-  else
-    command dsh "$@"
-  fi
-}
-DHEOF
-# dsh shell 集成——由 dsh-termux-deploy.sh 生成
-# 让 \`dsh\`(无参数)弹出交互菜单；\`dsh 参数\`仍走原生 dsh。
-DSH_PROJECT_DIR="\${DSH_PROJECT_DIR:-\$HOME/.dsh}"
-DSH_MENU_PATH="\$DSH_PROJECT_DIR/dshmenu.sh"
-function dsh {
-  if [ \$# -eq 0 ]; then
-    if [ -f "\$DSH_MENU_PATH" ]; then
-      bash "\$DSH_MENU_PATH"
-    else
-      echo "[dsh] 未找到菜单脚本: \$DSH_MENU_PATH"
-      command dsh "\$@"
-    fi
-  else
-    command dsh "\$@"
-  fi
-}
-
+  done
+  [ -s "$MENU_DIR/dshmenu.sh" ] || { err "dshmenu.sh 缺失，菜单未安装"; return 1; }
+  chmod +x "$MENU_DIR/dshmenu.sh" 2>/dev/null || true
   # 往 ~/.bashrc 加 source(幂等)
   local BASHRC="$HOME_DIR/.bashrc"
   if grep -q "dshrc.sh" "$BASHRC" 2>/dev/null; then
@@ -444,7 +410,6 @@ function dsh {
     printf '\n# dsh 控制菜单(dsh 无参弹菜单;带参数走原生)\nsource %s/dshrc.sh\n' "$MENU_DIR" >> "$BASHRC"
     ok "已在 ~/.bashrc 启用 dsh 菜单"
   fi
-  chmod +x "$MENU_DIR/dshmenu.sh" 2>/dev/null || true
   ok "dsh 菜单就绪: 新开 Termux 后输入 'dsh' 弹出菜单(dshmenu)"
 }
 
@@ -464,32 +429,37 @@ manifest(){
   chmod 600 "$HOME_DIR/.dsh_deploy_manifest.txt" 2>/dev/null
 }
 
-#------ 启动 UI(含手机/局域网访问) ------
+#------ 启动 UI ------
 serve(){
   have dsh || { err "dsh 未安装，请先: bash $0 install"; return 1; }
-  # 确保 dsh 启动器是带 --expose-internals 的自定义包装器（HMR 必需）。
-  # npm 装上 @deepseek-ai/dsh 时默认 bin 不带该 flag，会导致 HMR 报错。
-  if ! head -1 "$DSH_BIN" 2>/dev/null | grep -q "expose-internals"; then
+  # 确保 dsh 启动器是带 --expose-internals 的包装器（npm 升级/重装会覆盖它）。
+  # 读整个文件判断，不看第 1 行（第 1 行是 shebang）。
+  if ! grep -q -- "--expose-internals" "$DSH_BIN" 2>/dev/null; then
     warn "检测到 dsh 启动器缺少 --expose-internals，重建包装器..."
-    install_launcher
+    install_launcher || return 1
   fi
+  # DSH 0.2.1+ 拒绝 0.0.0.0 / :: 等通配监听地址，只接受具体本机 IP。
+  case "$LANG_HOST" in
+    0.0.0.0|::|"") err "0.3.0 不支持通配监听地址；局域网请用具体网卡 IP（菜单选项 3 或 serve --host <wlan_ip>）"; return 1 ;;
+  esac
   info "启动 DSH Web UI: $LANG_HOST:$LANG_PORT"
   echo "--------------------------------------------------------------"
-  echo "  本机访问:      http://127.0.0.1:$LANG_PORT"
-  local lanip; lanip="$(ifconfig 2>/dev/null | awk '/^[a-z]/{iface=$1}/inet /{print iface,$2}' | awk '$1 ~ /^wlan/{print $2; exit}' | cut -d: -f2)"
-  if [ -z "$lanip" ]; then lanip="$(ifconfig 2>/dev/null | awk '/^[a-z]/{iface=$1}/inet /{print iface,$2}' | grep -vE '^(lo|docker|tun|virbr)' | awk '{print $2; exit}' | cut -d: -f2)"; fi
-  [ -n "$lanip" ] && echo "  局域网设备访问: http://$lanip:$LANG_PORT"
+  echo "  访问地址:      http://$LANG_HOST:$LANG_PORT"
+  case "$LANG_HOST" in
+    127.0.0.1|localhost|::1) ;;
+    *) echo "  局域网设备访问: http://$LANG_HOST:$LANG_PORT" ;;
+  esac
   echo "--------------------------------------------------------------"
-  # 启动前自动打开浏览器(后台)到本机地址；服务起来后刷新即可。仅启动一个服务。
+  # 0.3.0 的 dsh web 默认会自己开浏览器，这里统一用 --no-open，再由本脚本决定是否打开。
   if command -v termux-open-url >/dev/null 2>&1; then
-    ( sleep 2; termux-open-url "http://127.0.0.1:$LANG_PORT" >/dev/null 2>&1 ) &
-    ok "已自动打开浏览器: http://127.0.0.1:$LANG_PORT"
+    ( sleep 2; termux-open-url "http://$LANG_HOST:$LANG_PORT" >/dev/null 2>&1 ) &
+    ok "已自动打开浏览器: http://$LANG_HOST:$LANG_PORT"
   fi
   # dsh 的 workspaceRoot 取 process.cwd()：必须先从干净工作区目录启动，
   # 否则 dsh 会把整个 $HOME(数GB)当工作区，导致前端工作区/目录/插件加载极慢或卡死。
   mkdir -p "$WORKSPACE"
   cd "$WORKSPACE" || { err "无法进入工作区 $WORKSPACE"; return 1; }
-  exec "$DSH_BIN" --profile web --host "$LANG_HOST" --port "$LANG_PORT"
+  exec "$DSH_BIN" --profile web --host "$LANG_HOST" --port "$LANG_PORT" --no-open
 }
 
 #------ 卸载 ------
@@ -524,7 +494,7 @@ case "$COMMAND" in
   help|--help|-h)
     echo "用法: bash $0 <命令> [--host ip] [--port 端口]"
     echo "  install [--cn]   完整安装(缺啥补啥，快)"
-    echo "  serve   [--host 0.0.0.0] [--port] 启动Web UI"
+    echo "  serve   [--host <具体本机IP>] [--port] 启动Web UI(0.3.0 拒绝 0.0.0.0)"
     echo "  mobile                            (重)生成手机端UI适配资源到 ~/.dsh-mobile"
     echo "  doctor                            环境自检"
     echo "  status                            服务状态"

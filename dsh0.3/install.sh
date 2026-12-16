@@ -1,0 +1,468 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# ============================================================================
+# dsh0.3/install.sh
+# Termux 上安装官方 DeepSeek Harness 0.3.x 的「薄移植层」安装器
+#
+# 设计原则（与旧版 dsh-termux-deploy.sh 的区别）：
+#   1. 官方包树交给 npm 原样安装（-g + 精确版本），不改 @deepseek-ai/* 内部代码
+#   2. 唯一需要替换的包内文件是 node-addon-require-builtin/lib/index.js
+#      （它没有 Android/bionic 预编译，而 0.3.0 profile 启动必经）
+#      → 用 sha256 三态校验重放：上游文件变了就拒绝改并报 PATCH_CONFLICT
+#   3. wrapper / shell 集成都在包外（$PREFIX/bin/dsh-termux、~/.dsh-termux），
+#      npm 升级重装不会和它抢文件
+#   4. 任何一步失败 → 非零退出；最后起一次真实 web 做冒烟，而不是只看"装完"
+#
+# 用法: bash install.sh [--version <精确版本>] [--skip-pkg] [--skip-smoke]
+# ============================================================================
+set -euo pipefail
+
+DEFAULT_VERSION="0.3.0-rc.3"
+DSH_VERSION="${DSH_VERSION:-$DEFAULT_VERSION}"
+SKIP_PKG=0
+SKIP_SMOKE=0
+
+usage() {
+  cat <<'EOF'
+用法: bash install.sh [选项]
+
+选项:
+  --version <ver>   指定 DSH 精确版本（默认 0.3.0-rc.3）
+  --skip-pkg        缺少工具链时不自动执行 pkg install
+  --skip-smoke      跳过最后的 web 冒烟测试（不推荐）
+  -h, --help        显示本帮助
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --version)
+      [ $# -ge 2 ] || { echo "缺少 --version 的值" >&2; exit 2; }
+      DSH_VERSION="$2"; shift 2 ;;
+    --skip-pkg) SKIP_PKG=1; shift ;;
+    --skip-smoke) SKIP_SMOKE=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "未知参数: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+case "$DSH_VERSION" in
+  [0-9]*.*.*) ;;
+  *) echo "版本号必须是精确的 x.y.z（含预发布后缀也可，如 0.3.0-rc.3）: $DSH_VERSION" >&2; exit 2 ;;
+esac
+
+# ---------------------------------------------------------------- 基础环境
+if [ -z "${PREFIX:-}" ] || [ ! -d "${PREFIX:-/nonexistent}" ]; then
+  echo "错误: 未检测到 Termux 环境（PREFIX 为空）。本脚本只能在 Termux 中运行。" >&2
+  exit 1
+fi
+: "${HOME:?HOME 未设置}"
+
+STATE_DIR="$HOME/.dsh-termux"
+PORT_DIR="$STATE_DIR/port"
+CACHE_DIR="$STATE_DIR/cache"
+LOG_DIR="$STATE_DIR/logs"
+BACKUP_DIR="$STATE_DIR/backups"
+MANIFEST="$STATE_DIR/manifest.json"
+mkdir -p "$STATE_DIR" "$PORT_DIR" "$CACHE_DIR" "$LOG_DIR" "$BACKUP_DIR"
+LOG_FILE="$LOG_DIR/install-$(date +%Y%m%d-%H%M%S).log"
+: >"$LOG_FILE"
+
+if [ -t 1 ]; then
+  C_I=$'\033[1;36m'; C_OK=$'\033[1;32m'; C_W=$'\033[1;33m'; C_E=$'\033[1;31m'; C_0=$'\033[0m'
+else
+  C_I=''; C_OK=''; C_W=''; C_E=''; C_0=''
+fi
+_ts() { date '+%H:%M:%S'; }
+step() { printf '\n%s== %s ==%s\n' "$C_I" "$*" "$C_0"; printf '%s [step] %s\n' "$(_ts)" "$*" >>"$LOG_FILE"; }
+info() { printf '%s[info]%s %s\n' "$C_I" "$C_0" "$*"; printf '%s [info] %s\n' "$(_ts)" "$*" >>"$LOG_FILE"; }
+ok()   { printf '%s[ ok ]%s %s\n' "$C_OK" "$C_0" "$*"; printf '%s [ok] %s\n' "$(_ts)" "$*" >>"$LOG_FILE"; }
+warn() { printf '%s[warn]%s %s\n' "$C_W" "$C_0" "$*" >&2; printf '%s [warn] %s\n' "$(_ts)" "$*" >>"$LOG_FILE"; }
+die()  { printf '%s[err ]%s %s\n' "$C_E" "$C_0" "$*" >&2; printf '%s [err] %s\n' "$(_ts)" "$*" >>"$LOG_FILE"; exit 1; }
+
+sha256_of() {
+  node -e 'const fs=require("fs"),c=require("crypto");process.stdout.write(c.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' "$1"
+}
+
+DSH_HOME="${DSH_HOME:-$HOME/.dsh}"
+WORKSPACE="${DSH_WORKSPACE:-$DSH_HOME/workspace}"
+BIN_DIR="$PREFIX/bin"
+
+info "日志: $LOG_FILE"
+info "目标版本: @deepseek-ai/dsh@$DSH_VERSION"
+
+# ---------------------------------------------------------------- [1/8] 工具链
+step "[1/8] 检查 Termux 工具链"
+missing=()
+for c in node npm clang cmake make python3 git curl pkg-config ld; do
+  command -v "$c" >/dev/null 2>&1 || missing+=("$c")
+done
+if [ "${#missing[@]}" -gt 0 ]; then
+  info "缺少: ${missing[*]}"
+  [ "$SKIP_PKG" -eq 1 ] && die "缺少工具链且指定了 --skip-pkg；请先执行: pkg install -y nodejs python clang make cmake binutils pkg-config git curl"
+  command -v pkg >/dev/null 2>&1 || die "缺少工具链且找不到 pkg 命令"
+  info "执行 pkg install -y nodejs python clang make cmake binutils pkg-config git curl ..."
+  pkg install -y nodejs python clang make cmake binutils pkg-config git curl >>"$LOG_FILE" 2>&1 \
+    || die "pkg install 失败，详见 $LOG_FILE"
+  missing=()
+  for c in node npm clang cmake make python3 git curl pkg-config ld; do
+    command -v "$c" >/dev/null 2>&1 || missing+=("$c")
+  done
+  [ "${#missing[@]}" -eq 0 ] || die "pkg install 后仍缺少: ${missing[*]}"
+  ok "工具链就绪"
+else
+  ok "工具链齐全"
+fi
+ok "node $(node -v)，npm $(npm -v)"
+# npm 全局目录必须在工具链就绪后再解析：全新 Termux 上 npm 此时才刚被装上
+NPM_ROOT="$(npm root -g 2>/dev/null || true)"
+[ -n "$NPM_ROOT" ] || die "无法获取 npm 全局目录（npm root -g 为空）"
+DSH_DIR="$NPM_ROOT/@deepseek-ai/dsh"
+info "npm 全局目录: $NPM_ROOT"
+
+# ---------------------------------------------------------------- [2/8] 版本与 engines 预检
+step "[2/8] 预检目标版本与 Node engines"
+META="$CACHE_DIR/dsh-$DSH_VERSION.json"
+if ! curl -fsSL --retry 2 --max-time 30 "https://registry.npmjs.org/@deepseek-ai/dsh/$DSH_VERSION" -o "$META" 2>/dev/null; then
+  curl -fsSL --retry 2 --max-time 30 "https://registry.npmmirror.com/@deepseek-ai/dsh/$DSH_VERSION" -o "$META" 2>/dev/null \
+    || die "无法获取 @deepseek-ai/dsh@$DSH_VERSION 的元数据（网络不通？）"
+fi
+ENGINES_NODE="$(node -e 'const j=require(process.argv[1]);process.stdout.write((j.engines&&j.engines.node)||"")' "$META")"
+[ -n "$ENGINES_NODE" ] || die "目标版本元数据缺少 engines.node，拒绝继续"
+
+check_engines() {
+  DSH_ENGINES="$1" NODE_VER="$2" node <<'NODE'
+const range = (process.env.DSH_ENGINES || '').trim();
+const curStr = (process.env.NODE_VER || '').trim();
+const cur = parseVer(curStr);
+function parseVer(s) {
+  const m = String(s).replace(/^v/, '').match(/^(\d+)\.(\d+)\.(\d+)/);
+  return m ? [+m[1], +m[2], +m[3]] : null;
+}
+function cmp(a, b) { return a[0] - b[0] || a[1] - b[1] || a[2] - b[2]; }
+function okClause(clause) {
+  const c = clause.trim();
+  if (!c || c === '*') return true;
+  const m = c.match(/^(>=|<=|>|<|=|\^|~)?\s*v?(\d+|[xX*])(?:\.(\d+|[xX*]))?(?:\.(\d+|[xX*]))?$/);
+  if (!m) return false;
+  const op = m[1] || '=';
+  const raw = [m[2], m[3], m[4]];
+  const w = raw.map(p => (p === undefined || /^[xX*]$/.test(p)) ? null : +p);
+  if (w.includes(null) && op === '=') {
+    for (let i = 0; i < w.length; i++) if (w[i] !== null && cur[i] !== w[i]) return false;
+    return true;
+  }
+  const base = [w[0] ?? 0, w[1] ?? 0, w[2] ?? 0];
+  if (op === '>=') return cmp(cur, base) >= 0;
+  if (op === '>') return cmp(cur, base) > 0;
+  if (op === '<=') return cmp(cur, base) <= 0;
+  if (op === '<') return cmp(cur, base) < 0;
+  if (op === '=') return cmp(cur, base) === 0;
+  if (op === '^') {
+    let hi;
+    if (base[0] > 0) hi = [base[0] + 1, 0, 0];
+    else if (base[1] > 0) hi = [0, base[1] + 1, 0];
+    else hi = [0, 0, base[2] + 1];
+    return cmp(cur, base) >= 0 && cmp(cur, hi) < 0;
+  }
+  if (op === '~') {
+    const hi = [base[0], base[1] + 1, 0];
+    return cmp(cur, base) >= 0 && cmp(cur, hi) < 0;
+  }
+  return false;
+}
+if (!cur) { console.error(`无法解析 Node 版本: ${curStr}`); process.exit(2); }
+const clauses = range.split('||').map(s => s.trim()).filter(Boolean);
+const pass = clauses.length > 0 && clauses.some(c => c.split(/\s+/).every(okClause));
+if (!pass) {
+  console.error(`当前 Node ${curStr} 不满足 engines.node = "${range}"（Termux 请 pkg install nodejs 或 nodejs-lts）`);
+  process.exit(1);
+}
+console.log(`Node ${curStr} 满足 "${range}"`);
+NODE
+}
+eng_msg="$(check_engines "$ENGINES_NODE" "$(node -v)")" || die "Node 版本不满足目标版本要求"
+ok "$eng_msg"
+
+# ---------------------------------------------------------------- [3/8] npm 安装
+step "[3/8] 安装 @deepseek-ai/dsh@$DSH_VERSION（含 koffi 现场编译，5~15 分钟）"
+case "$(uname -m)" in
+  aarch64|arm64) TARGET="aarch64-linux-android30" ;;
+  armv7l|armv8l) TARGET="armv7a-linux-androideabi30" ;;
+  x86_64)        TARGET="x86_64-linux-android30" ;;
+  *)             TARGET="aarch64-linux-android30"; warn "未知架构 $(uname -m)，按 arm64 处理" ;;
+esac
+info "编译目标: $TARGET"
+
+if ! ( export CFLAGS="-target $TARGET" CXXFLAGS="-target $TARGET" CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-2}"; \
+       npm install -g "@deepseek-ai/dsh@$DSH_VERSION" --foreground-scripts --no-audit --no-fund 2>&1 | tee -a "$LOG_FILE"; \
+       exit "${PIPESTATUS[0]}" ); then
+  die "npm 安装失败；查看 $LOG_FILE（常见原因：koffi 编译缺工具链/网络中断/磁盘不足）"
+fi
+ok "npm install 完成"
+
+# ---------------------------------------------------------------- [4/8] 包树完整性校验
+step "[4/8] 校验安装结果（版本精确一致、无旧版本残留）"
+node - "$NPM_ROOT" "$DSH_VERSION" <<'NODE' || die "包树校验失败（见上方输出）"
+const fs = require('fs'), path = require('path');
+const [root, target] = process.argv.slice(2);
+const dshDir = path.join(root, '@deepseek-ai', 'dsh');
+let dshPkg;
+try { dshPkg = JSON.parse(fs.readFileSync(path.join(dshDir, 'package.json'), 'utf8')); }
+catch { console.error('未找到已安装的 @deepseek-ai/dsh'); process.exit(1); }
+if (dshPkg.version !== target) {
+  console.error(`版本不符: 期望 ${target}, 实际 ${dshPkg.version}`);
+  process.exit(1);
+}
+const bad = [];
+for (const scope of [path.join(root, '@deepseek-ai'), path.join(dshDir, 'node_modules', '@deepseek-ai')]) {
+  if (!fs.existsSync(scope)) continue;
+  for (const name of fs.readdirSync(scope)) {
+    if (!name.startsWith('dsh-') && name !== 'dsh') continue; // cordis/schemastery 等独立版本包不在校验范围
+    const dir = path.join(scope, name);
+    let pj;
+    try { pj = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')); }
+    catch { bad.push(name + '（无法读取 package.json）'); continue; }
+    if (pj.version !== target) bad.push(`@deepseek-ai/${name}@${pj.version}（期望 ${target}）`);
+  }
+}
+if (bad.length) {
+  console.error('包树不纯（可能有旧版本残留）:\n  ' + bad.join('\n  '));
+  process.exit(1);
+}
+console.log(`版本一致: @deepseek-ai/dsh@${target}，全部 dsh-* 子包同版本`);
+NODE
+ok "包树校验通过"
+
+# ---------------------------------------------------------------- [5/8] 移植层：require-builtin shim
+step "[5/8] 移植层：替换 node-addon-require-builtin 为 JS shim（三态校验）"
+SHIM_TPL="$PORT_DIR/require-builtin-shim.js"
+cat >"$SHIM_TPL" <<'EOF'
+'use strict';
+// dsh-termux port: JS stand-in for the native `node-addon-require-builtin` loader.
+// 原生包没有 Android/bionic 预编译且发布包不带源码（fail-closed），
+// 而 0.3.0 的 profile-boot 启动必经它。必须配合 `node --expose-internals` 运行。
+const { createRequire } = require('node:module');
+let req;
+function requireBuiltin(id) {
+  if (!req) req = createRequire(__filename);
+  return req(id);
+}
+const api = {
+  requireBuiltin,
+  isAllowedInternalId: () => true,
+  getBindingInfo: () => ({ product: 'node-addon-require-builtin', backend: 'js-shim', abi: 'none' }),
+};
+module.exports = api;
+module.exports.__esModule = true;
+module.exports.default = api;
+EOF
+
+SHIM_TARGET="$(node -e '
+const { createRequire } = require("node:module");
+const path = require("path");
+const r = createRequire(path.join(process.argv[1], "package.json"));
+process.stdout.write(r.resolve("node-addon-require-builtin"));
+' "$DSH_DIR" 2>/dev/null || true)"
+[ -n "$SHIM_TARGET" ] && [ -f "$SHIM_TARGET" ] || die "找不到已安装的 node-addon-require-builtin（npm 布局变化？请检查 $DSH_DIR）"
+info "shim 目标: $SHIM_TARGET"
+
+cat >"$PORT_DIR/apply-shim.cjs" <<'EOF'
+// 三态判定：已应用 → 跳过；等于记录的上游哈希 → 重放；都不是 → 冲突拒绝
+const fs = require('fs');
+const crypto = require('crypto');
+const path = require('path');
+const [manifestPath, shimTpl, target, dshVersion] = process.argv.slice(2);
+const sha = (p) => crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+const ID = 'require-builtin-shim';
+let manifest = { dshVersion: null, patches: {} };
+if (fs.existsSync(manifestPath)) {
+  try { manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')); }
+  catch { console.error('manifest 损坏: ' + manifestPath); process.exit(2); }
+  manifest.patches = manifest.patches || {};
+}
+const cur = sha(target);
+const applied = sha(shimTpl);
+const rec = manifest.patches[ID];
+const writeShim = () => {
+  const backup = target + '.dsh-upstream';
+  if (!fs.existsSync(backup)) fs.copyFileSync(target, backup);
+  fs.copyFileSync(shimTpl, target);
+};
+if (!rec) {
+  manifest.patches[ID] = { path: target, upstreamSha256: cur, appliedSha256: applied, dshVersion };
+  writeShim();
+  manifest.patches[ID].appliedSha256 = sha(target);
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+  console.log('APPLIED');
+  process.exit(0);
+}
+if (cur === rec.appliedSha256) { console.log('SKIP (already applied)'); process.exit(0); }
+if (cur === rec.upstreamSha256) {
+  writeShim();
+  rec.appliedSha256 = sha(target);
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+  console.log('REAPPLIED');
+  process.exit(0);
+}
+console.error('PATCH_CONFLICT: 目标文件既不是上次的 shim，也不是记录的上游版本。');
+console.error('  目标: ' + target);
+console.error('  当前 sha256:     ' + cur);
+console.error('  记录上游 sha256: ' + rec.upstreamSha256);
+console.error('  记录产物 sha256: ' + rec.appliedSha256);
+console.error('说明上游升级改了 node-addon-require-builtin，需要人工评审（先看新版本 npm pack 的 lib/index.js），本步骤未修改任何文件。');
+process.exit(3);
+EOF
+
+shim_state="$(node "$PORT_DIR/apply-shim.cjs" "$MANIFEST" "$SHIM_TPL" "$SHIM_TARGET" "$DSH_VERSION")" || {
+  rc=$?
+  die "shim 应用失败（退出码 $rc，见上方说明）"
+}
+case "$shim_state" in
+  APPLIED)   ok "shim 已应用（上游原始文件备份为 *.dsh-upstream）" ;;
+  REAPPLIED) ok "检测到 npm 重装了包，shim 已重新应用" ;;
+  SKIP*)     ok "shim 已是最新（幂等跳过）" ;;
+esac
+
+# ---------------------------------------------------------------- [6/8] 包外文件：wrapper + shell 集成
+step "[6/8] 写入包外启动器与 shell 集成"
+write_if_changed() { # $1=src $2=dst $3=mode
+  if [ -f "$2" ] && [ "$(sha256_of "$1")" = "$(sha256_of "$2")" ]; then
+    ok "$2 已是最新"
+    return 0
+  fi
+  mkdir -p "$(dirname "$2")"
+  cp "$1" "$2"
+  chmod "$3" "$2"
+  ok "已写入 $2"
+}
+
+cat >"$PORT_DIR/dsh-termux" <<EOF
+#!$BIN_DIR/sh
+# generated by dsh0.3/install.sh — 以 --expose-internals 启动官方 dsh 入口
+exec "$BIN_DIR/node" --expose-internals "$NPM_ROOT/@deepseek-ai/dsh/lib/bin.js" "\$@"
+EOF
+write_if_changed "$PORT_DIR/dsh-termux" "$BIN_DIR/dsh-termux" 755
+
+cat >"$PORT_DIR/dshrc.sh" <<'EOF'
+# dsh-termux shell 集成（由 dsh0.3/install.sh 生成）
+# 目的：让 `dsh` 永远走 dsh-termux 包装器（带 --expose-internals），
+# 不覆盖 npm 管理的 $PREFIX/bin/dsh。
+if command -v dsh-termux >/dev/null 2>&1; then
+  dsh() { command dsh-termux "$@"; }
+fi
+EOF
+write_if_changed "$PORT_DIR/dshrc.sh" "$STATE_DIR/dshrc.sh" 644
+BASHRC="$HOME/.bashrc"
+if grep -qF "$STATE_DIR/dshrc.sh" "$BASHRC" 2>/dev/null; then
+  ok "~/.bashrc 已包含 dsh-termux 引用"
+else
+  printf '\n# dsh-termux shell 集成\nexport DSH_HOME="${DSH_HOME:-$HOME/.dsh}"\nsource "%s/dshrc.sh"\n' "$STATE_DIR" >>"$BASHRC"
+  ok "已在 ~/.bashrc 追加 dsh-termux 引用"
+fi
+
+# ---------------------------------------------------------------- [7/8] 工作区合并
+step "[7/8] 工作区与 profile patch（只合并缺失项，不覆盖用户内容）"
+mkdir -p "$DSH_HOME" "$WORKSPACE" "$DSH_HOME/profiles/web"
+PATCH="$DSH_HOME/profiles/web/cordis.patch.yml"
+if grep -qE '^[[:space:]]*(- )?id:[[:space:]]*fs-sandbox' "$PATCH" 2>/dev/null; then
+  ok "cordis.patch.yml 已有 fs-sandbox，保持不变"
+elif [ ! -f "$PATCH" ] || [ ! -s "$PATCH" ] || [ "$(tr -d '[:space:]' <"$PATCH")" = "[]" ]; then
+  cat >"$PATCH" <<EOF
+# dsh0.3/install.sh: 固定工作区到 Termux 私有目录
+- id: fs-sandbox
+  config:
+    cwd: $WORKSPACE
+EOF
+  ok "已写入 fs-sandbox 工作区配置: $WORKSPACE"
+else
+  trimmed="$(tr -d '[:space:]' <"$PATCH")"
+  case "$trimmed" in
+    \[*)
+      warn "cordis.patch.yml 是行内 YAML 数组，无法安全追加；请手动把下面的条目并入:"
+      warn "  - id: fs-sandbox / config: cwd: $WORKSPACE"
+      ;;
+    *)
+      cp "$PATCH" "$BACKUP_DIR/cordis.patch.$(date +%Y%m%d-%H%M%S).yml"
+      [ -z "$(tail -c 1 "$PATCH")" ] || printf '\n' >>"$PATCH"
+      printf '- id: fs-sandbox\n  config:\n    cwd: %s\n' "$WORKSPACE" >>"$PATCH"
+      ok "已向 cordis.patch.yml 追加 fs-sandbox（原文件已备份到 $BACKUP_DIR）"
+      ;;
+  esac
+fi
+ok "工作区: $WORKSPACE"
+
+# ---------------------------------------------------------------- [8/8] 冒烟验证
+step "[8/8] 冒烟验证（真实启动 web + 探活 + koffi 加载）"
+KOFFI_PJ="$(find "$NPM_ROOT" -maxdepth 8 -type f -path '*/koffi/package.json' -print 2>/dev/null | head -n 1 || true)"
+if [ -n "$KOFFI_PJ" ]; then
+  KOFFI_DIR="${KOFFI_PJ%/package.json}"
+  if node -e 'require(process.argv[1])' "$KOFFI_DIR" >/dev/null 2>"$LOG_DIR/koffi-load.err"; then
+    ok "koffi 原生模块可加载（$KOFFI_DIR）"
+  else
+    warn "koffi 加载失败: $(head -n 1 "$LOG_DIR/koffi-load.err" 2>/dev/null || true)"
+    die "koffi 原生模块不可用（详见 $LOG_DIR/koffi-load.err）"
+  fi
+else
+  die "未找到 koffi 包，安装不完整"
+fi
+
+if [ "$SKIP_SMOKE" -eq 1 ]; then
+  warn "已指定 --skip-smoke，跳过 web 启动验证"
+else
+  SMOKE_LOG="$LOG_DIR/smoke-$(date +%Y%m%d-%H%M%S).log"
+  SMOKE_PORT="$(node -e '
+const net = require("net");
+const s = net.createServer();
+s.once("error", () => { process.stdout.write("3080"); process.exit(0); });
+s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => process.stdout.write(String(p))); });
+')"
+  info "启动 dsh web（127.0.0.1:$SMOKE_PORT，最长等待 60s，日志 $SMOKE_LOG）..."
+  ( cd "$WORKSPACE" && exec "$BIN_DIR/dsh-termux" web --host 127.0.0.1 --port "$SMOKE_PORT" --no-open >"$SMOKE_LOG" 2>&1 ) &
+  SMOKE_PID=$!
+  HTTP_CODE=""
+  i=0
+  while [ "$i" -lt 60 ]; do
+    kill -0 "$SMOKE_PID" 2>/dev/null || break
+    HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:$SMOKE_PORT/" 2>/dev/null || true)"
+    case "$HTTP_CODE" in
+      200|301|302|303|307|308) break ;;
+    esac
+    i=$((i + 1))
+    sleep 1
+  done
+  # 收尾：先杀子进程再杀主进程，避免残留
+  pkill -P "$SMOKE_PID" 2>/dev/null || true
+  kill "$SMOKE_PID" 2>/dev/null || true
+  sleep 0.3
+  kill -9 "$SMOKE_PID" 2>/dev/null || true
+  wait "$SMOKE_PID" 2>/dev/null || true
+  case "$HTTP_CODE" in
+    200|301|302|303|307|308) ok "web 探活成功（HTTP $HTTP_CODE）" ;;
+    *)
+      warn "web 冒烟失败（HTTP=${HTTP_CODE:-无响应}），日志末尾:"
+      tail -n 25 "$SMOKE_LOG" >&2 || true
+      die "DSH 启动失败，请先排障；安装日志: $LOG_FILE"
+      ;;
+  esac
+fi
+
+# ---------------------------------------------------------------- 收尾：记录版本
+node - "$MANIFEST" "$DSH_VERSION" <<'NODE'
+const fs = require('fs');
+const [m, v] = process.argv.slice(2);
+const j = JSON.parse(fs.readFileSync(m, 'utf8'));
+j.dshVersion = v;
+j.updatedAt = new Date().toISOString();
+fs.writeFileSync(m, JSON.stringify(j, null, 2) + '\n');
+NODE
+
+printf '\n%s===== 安装完成 =====%s\n' "$C_OK" "$C_0"
+cat <<EOF
+  dsh 版本 : $DSH_VERSION
+  启动命令 : 新开一个 Termux 会话后执行 `dsh web --no-open`
+             （或立刻在当前会话执行: source ~/.bashrc）
+  本机访问 : http://127.0.0.1:3080
+  数据目录 : $DSH_HOME
+  移植状态 : $MANIFEST   （记录 shim 的上游/产物 sha256，升级时凭它判定重放或冲突）
+  安装日志 : $LOG_FILE
+EOF

@@ -3,6 +3,9 @@
 在 **Termux / Android** 上一键部署 **DeepSeek Harness（DSH / `dsh web`）** 的脚本 +
 手机端 UI 适配层。目标：**一条命令在干净的 Termux 上装好 DSH 并跑起来**。
 
+> 当前启动器 / 控制菜单已适配 **DSH 0.3.0-rc.3**（`dsh web --host/--port/--no-open`，
+> 局域网直接用 `--host <网卡 IP>`，不再用 caddy / 注入 client.js）。
+
 DSH 官方文档假设的是普通 Linux；Termux（无传统 root、缺 node-gyp、Android 内核缺
 Landlock/bubblewrap、原生模块需现场编译）无法直接 `npm install -g` 跑起来。
 本仓库把这些 Termux 差异、缺包、编译坑全部封装进 `install`，并附手机端适配。
@@ -77,7 +80,7 @@ dsh web
 | **DSH 本体** | `npm install -g @deepseek-ai/dsh` | 主程序 |
 | **sharp 运行时** | `@img/sharp-wasm32` + `@emnapi/runtime` | **android-arm64 无 sharp 原生二进制，必须 WASM 兜底** |
 
-> 环境要求版本：Node ≥ 22.12（DSH 依赖）。
+> 环境要求版本：Node `^24.22.3 || >=26.13.1`（DSH 0.3.0 的 `engines`；25.x 不在范围内）。
 
 ---
 
@@ -86,7 +89,7 @@ dsh web
 | 命令 | 说明 |
 |------|------|
 | `install` | 完整安装（自动装依赖/编译/装 DSH/打补丁/验证） |
-| `serve [--host 0.0.0.0] [--port]` | 启动 Web UI（`--host 0.0.0.0` 供局域网访问） |
+| `serve [--host <具体本机IP>] [--port]` | 启动 Web UI（0.3.0 拒绝 `0.0.0.0`；局域网用具体 `wlan` IP，或直接用菜单选项 3） |
 | `doctor` | 环境自检（node/编译链/DSH 是否就绪） |
 | `status` | 查看服务/进程状态 |
 | `mobile` | 重新生成手机端 UI 适配资源到 `~/.dsh-mobile` |
@@ -106,7 +109,7 @@ dsh web
 | **`~/.dsh/workspace`** | DSH 的工作区根（fs-sandbox 默认目录） | DSH Web UI 读写文件都在这里，便于删除、不散到手机存储。可用 `DSH_WORKSPACE` 覆盖。 |
 | **`~/.dsh/profiles/web/cordis.patch.yml`** | DSH 设置面板的 patch 配置（cwd 指向 workspace） | DSH 启动必需的 profile 配置。 |
 | **`~/.dsh-mobile/`** | 手机端 UI 适配资源 | 手机浏览器注入用：`mobile.css`(样式)、`dsh-mobile.user.js`(Tampermonkey)、`bookmarklet.txt`(书签)。**一键安装会从 GitHub 自动下载**，无需 clone。 |
-| **`~/.dsh/dshmenu.sh`** | DSH 交互控制菜单脚本 | 让 `dsh`(无参数) 弹出：启动 / 自定义端口 / 局域网 / 状态 / 卸载 的菜单。 |
+| **`~/.dsh/dshmenu.sh`** | DSH 交互控制菜单脚本 | 让 `dsh`(无参数) 弹出：本机启动 / 自定义端口 / 局域网启动 / 停止 / 状态 / 卸载 的菜单。 |
 | **`~/.dsh/dshrc.sh`** | shell 集成片段（定义 `dsh` 函数） | 让 `dsh` 无参数弹菜单、带参数走原生。由 install 自动 source 进 `~/.bashrc`。 |
 | **`~/.bashrc` 追加的一行** | `source ~/.dsh/dshrc.sh` | 每次开 Termux 自动启用 dsh 控制菜单。幂等，不会重复添加。 |
 | **`~/.npmrc`** | npm 配置(registry/镜像/超时) | 安装 DSH 时的网络配置，安装前会先备份为 `.npmrc.dsh.bak`，卸载可还原。 |
@@ -117,42 +120,43 @@ dsh web
 
 ## DSH 控制菜单（dshmenu）
 
-安装后输入 **`dsh`**（不带参数）或在菜单里操作，会弹出交互式控制菜单：
+安装后输入 **`dsh`**（不带参数）弹出交互式控制菜单（适配 DSH 0.3.0+）：
 
 ```
-╔══════════════════════════════════╗
-║          DSH 控制菜单            ║
-║  1) 直接启动        → dsh web   ║
-║  2) 自定义端口启动  → 输入端口   ║
-║  3) 开启局域网      → 配置caddy   ║
-║  4) 局域网状态      → 查看/关闭   ║
-║  5) 查看状态                    ║
-║  6) 完全卸载                    ║
-║  0) 退出                        ║
-╚══════════════════════════════════╝
+──────────────────────────────────────────
+  DSH 控制菜单（适配 DSH 0.3.0+）
+──────────────────────────────────────────
+  1) 本机启动        127.0.0.1:3080
+  2) 自定义端口启动  127.0.0.1:<端口>
+  3) 局域网启动      --host <局域网 IP>
+  4) 停止服务
+  5) 查看状态
+  6) 完全卸载
+  0) 退出
+──────────────────────────────────────────
 ```
 
 ### 各选项行为
 
 | 输入 | 行为 |
 |------|------|
-| **1** | 后台**常驻**启动（默认 `127.0.0.1:3080`），自动打开浏览器，回车返回菜单 |
-| **2** | 提示输入端口，**测试模式**：开启端口供测试，**按回车返回菜单那一刻才关闭端口**；输 `0` 返回上一层 |
-| **3** | **开启局域网**：预检（`client.js` 未注入→可开启；已注入→显示"局域网已开启"+拉起 dsh(3080)与 caddy）→ 风险确认(y/其他返回) → 输转发端口(0返回/3080不可用/默认8080) → 注入 client.js + 启动 caddy → 显示本机/局域网地址；**回车返回菜单自动关闭 caddy** |
-| **4** | **局域网状态**：显示转发端口 + caddy 状态；输 `y` 一键关闭（**还原 client.js** + 停 caddy + 删配置），其他返回菜单 |
-| **5** | 查看 DSH 服务/安装状态，回车返回菜单 |
-| **6** | 完全卸载（**6 确认卸载并退出菜单/0 返回菜单/其他无效**） |
-| **0** | 退出菜单 |
+| **1** | 后台常驻启动本机服务 `127.0.0.1:3080`（`--no-open`），探活就绪后自动打开浏览器；pidfile 记录，退出菜单后继续运行 |
+| **2** | 输入端口（1-65535，回车默认 3080）后同选项 1 启动；端口非法会重问；Ctrl-C 返回 |
+| **3** | 取局域网 IP → 风险确认（输入 `y`）→ 端口（默认 3080）→ 若有旧实例先确认停止 → `dsh web --host <局域网IP> --port <端口> --no-open`；服务常驻，本机和局域网都用 `http://<IP>:<端口>` 访问 |
+| **4** | 停止当前 dsh 服务（按 pidfile / 进程命令行定位，只停该 PID，不误杀其它进程） |
+| **5** | 查看运行状态：PID、监听地址/端口、访问地址、日志路径 |
+| **6** | 完全卸载（输入 `y` 确认）：停服务，删本体、`dsh` 命令、`~/.dsh`、`~/.dsh-mobile`、`.bashrc` 引用，还原 `.npmrc` |
+| **0** | 退出菜单（后台服务不受影响） |
 
-### 局域网访问（选项3）
-dsh 官方**仅允许本机监听 `127.0.0.1`**（安全限制，不支持 `0.0.0.0`）。局域网访问通过 **caddy 反向代理**实现：caddy 在转发端口监听并**改写 Host/Origin/Referer 为 `localhost`**（`header_up`），反代到 dsh 本机 `127.0.0.1:3080`；同时**注入 `client.js`**（`crypto.randomUUID`→`randomUuid`），解决局域网非 secure context 下前端 id 生成失败。其它设备通过 `http://<本机IP>:<转发端口>` 访问，预览设置等接口正常。
-- 本机始终 `127.0.0.1:3080`；转发端口默认 `8080`，不可用 `3080`，`0` 返回；**不自动打开浏览器**。
-- 预检按 `client.js` 是否已注入（含 `randomUuid()`）判定：未注入→可开启；已注入→已开启（拉起 3080 与 caddy）。
-- 关闭（选项4 输 y）会**还原 client.js** + 停 caddy + 删配置。
-- ⚠ 局域网会对同 Wi-Fi 设备开放；**dsh 升级会覆盖注入**，需重开。
+### 局域网访问（选项 3）
+dsh 0.2.1+ 拒绝 `0.0.0.0` 等通配监听地址，但允许绑定**具体本机网卡 IP**；0.3.0 的浏览器端也已自带 `randomUuid`。因此局域网不再需要 caddy 反向代理，也不再注入 / 修改 `client.js`：
+- 直接 `dsh web --host <wlan_ip> --port 3080 --no-open`；绑定 IP 本身即可通过 Host 校验，无需 `--trusted-host`（若遇 Host/WebSocket 被拒，可手动加 `--trusted-host <ip>:<port>`）。
+- 其它设备访问 `http://<wlan_ip>:3080`；本机浏览器也用该地址（服务只绑定 wlan 网卡 IP，不监听 `127.0.0.1`）。
+- ⚠ 同一 Wi-Fi/局域网内设备均可访问 DSH（含读写文件、执行命令能力），仅建议在可信网络使用；用完在菜单选 4 停止。
+- 切回本机模式：菜单选 4 停止后选 1 或 2。
 
-### 卸载范围（选项6）
-完全卸载会清理：**DSH 本体、`dsh` 命令、`~/.dsh`(配置/会话/工作区/menu)、`~/.dsh-mobile`，并移除 `~/.bashrc` 里的 dsh 菜单引用**。**npm 全局包（pnpm/node-gyp 等）保留**，不会误删环境工具。
+### 卸载范围（选项 6）
+完全卸载会清理：**DSH 本体、`dsh` 命令、`~/.dsh`(配置/会话/工作区/menu)、`~/.dsh-mobile`，并移除 `~/.bashrc` 里的 dsh 菜单引用**，并还原 `.npmrc.dsh.bak`。**npm 全局包（pnpm/node-gyp 等）保留**，不会误删环境工具。
 
 > 启动命令 `dsh web` 由 install 自动启用（写入 `~/.bashrc`）。若手动 clone 使用，请先 `source ~/.dsh/dshrc.sh`。
 
@@ -160,7 +164,7 @@ dsh 官方**仅允许本机监听 `127.0.0.1`**（安全限制，不支持 `0.0.
 
 ## 手机端 UI 适配
 
-DSH 的 Web UI 默认仅绑 `127.0.0.1`；`serve --host 0.0.0.0` 放开供手机/局域网访问，
+DSH 的 Web UI 默认只绑 `127.0.0.1`；0.3.0 可用 `serve --host <具体网卡IP>`（或菜单选项 3）供手机/局域网访问，
 并自动打印访问地址。手机窄屏下设置面板易出现布局问题（左栏过宽、文本竖排、
 卡片被截半），仓库提供**本地可编辑**的适配方案（`mobile/`），三种注入方式：
 
@@ -186,7 +190,7 @@ bash ~/storage/dsh-src/dsh-termux-deploy.sh uninstall
 curl -fsSL https://gitee.com/Zyudgitee/Deepseek-harness-termux/raw/main/dsh-termux-deploy.sh -o ~/dsh-termux-deploy.sh \
   && bash ~/dsh-termux-deploy.sh uninstall
 
-# ③ 已装 dshmenu 菜单：直接选「5 完全卸载」
+# ③ 已装 dshmenu 菜单：直接选「6 完全卸载」
 dshmenu
 ```
 
