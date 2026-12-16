@@ -96,12 +96,17 @@ missing=()
 for c in node npm clang cmake make python3 git curl pkg-config ld; do
   command -v "$c" >/dev/null 2>&1 || missing+=("$c")
 done
-if [ "${#missing[@]}" -gt 0 ]; then
-  info "缺少: ${missing[*]}"
-  [ "$SKIP_PKG" -eq 1 ] && die "缺少工具链且指定了 --skip-pkg；请先执行: pkg install -y nodejs python clang make cmake binutils pkg-config git curl"
+# 库/头文件型依赖（不提供命令，用 dpkg 判断）：koffi 等原生模块编译需要
+lib_missing=()
+for p in libandroid-spawn libandroid-support libandroid-glob; do
+  dpkg -s "$p" >/dev/null 2>&1 || lib_missing+=("$p")
+done
+if [ "${#missing[@]}" -gt 0 ] || [ "${#lib_missing[@]}" -gt 0 ]; then
+  info "缺少: ${missing[*]:-} ${lib_missing[*]:-}"
+  [ "$SKIP_PKG" -eq 1 ] && die "缺少工具链且指定了 --skip-pkg；请先执行: pkg install -y nodejs python clang make cmake binutils pkg-config git curl ${lib_missing[*]:-}"
   command -v pkg >/dev/null 2>&1 || die "缺少工具链且找不到 pkg 命令"
-  info "执行 pkg install -y nodejs python clang make cmake binutils pkg-config git curl ..."
-  pkg install -y nodejs python clang make cmake binutils pkg-config git curl >>"$LOG_FILE" 2>&1 \
+  info "执行 pkg install -y nodejs python clang make cmake binutils pkg-config git curl ${lib_missing[*]:-} ..."
+  pkg install -y nodejs python clang make cmake binutils pkg-config git curl "${lib_missing[@]}" >>"$LOG_FILE" 2>&1 \
     || die "pkg install 失败，详见 $LOG_FILE"
   missing=()
   for c in node npm clang cmake make python3 git curl pkg-config ld; do
@@ -184,7 +189,7 @@ eng_msg="$(check_engines "$ENGINES_NODE" "$(node -v)")" || die "Node 版本不�
 ok "$eng_msg"
 
 # ---------------------------------------------------------------- [3/8] npm 安装
-step "[3/8] 安装 @deepseek-ai/dsh@$DSH_VERSION（含 koffi 现场编译，5~15 分钟）"
+step "[3/8] 安装 @deepseek-ai/dsh@$DSH_VERSION（含 koffi / node-pty 现场编译，5~20 分钟）"
 case "$(uname -m)" in
   aarch64|arm64) TARGET="aarch64-linux-android30" ;;
   armv7l|armv8l) TARGET="armv7a-linux-androideabi30" ;;
@@ -193,10 +198,80 @@ case "$(uname -m)" in
 esac
 info "编译目标: $TARGET"
 
-if ! ( export CFLAGS="-target $TARGET" CXXFLAGS="-target $TARGET" CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-2}"; \
-       npm install -g "@deepseek-ai/dsh@$DSH_VERSION" --foreground-scripts --no-audit --no-fund 2>&1 | tee -a "$LOG_FILE"; \
-       exit "${PIPESTATUS[0]}" ); then
-  die "npm 安装失败；查看 $LOG_FILE（常见原因：koffi 编译缺工具链/网络中断/磁盘不足）"
+# npm（12+）默认拦截依赖的安装脚本：未列入 allow-scripts 的包不执行 install/postinstall，
+# 但 npm 仍以 0 退出、只打印 warn。koffi / node-pty 就是靠安装脚本现场编译的，
+# 不放开的话装完能过、运行时才报 "Cannot find the native Koffi module"。
+# 名单来自 npm 自己打印的 "not covered by allowScripts" 列表（dsh 0.3.0-rc.3）：
+#   @deepseek-ai/dsh-subprocess-local(postinstall) koffi(install) node-pty(install+postinstall) protobufjs
+NPM_ALLOW_PKGS="@deepseek-ai/dsh-subprocess-local,koffi,node-pty,protobufjs"
+
+# node-pty 用 node-gyp 编译：需要 Node 头文件，且 Termux（OS=android）下 common.gypi
+# 需补 android_ndk_path 默认值，否则 gyp 报未定义变量。
+patch_cached_common_gypi() {
+  local f n=0
+  for f in "$HOME"/.cache/node-gyp/*/include/node/common.gypi; do
+    [ -f "$f" ] || continue
+    if grep -q "'android_ndk_path%'" "$f"; then
+      n=$((n + 1))
+      continue
+    fi
+    GYPFILE="$f" node - <<'NODE' || return 1
+const fs = require('fs');
+const p = process.env.GYPFILE;
+let s = fs.readFileSync(p, 'utf8');
+const anchor = "'variables': {";
+const i = s.indexOf(anchor);
+if (i < 0) process.exit(3);
+s = s.slice(0, i + anchor.length) + "\n    'android_ndk_path%': ''," + s.slice(i + anchor.length);
+fs.writeFileSync(p, s);
+NODE
+    n=$((n + 1))
+  done
+  [ "$n" -gt 0 ]
+}
+prepare_node_gyp() {
+  if [ -f "$PREFIX/include/node/node.h" ]; then
+    export npm_config_nodedir="$PREFIX"
+    info "使用 Termux 自带 Node 头文件: $PREFIX/include/node"
+    return 0
+  fi
+  local gyp="" c
+  for c in "$NPM_ROOT/npm/node_modules/node-gyp/bin/node-gyp.js" "$PREFIX/lib/node_modules/npm/node_modules/node-gyp/bin/node-gyp.js"; do
+    if [ -f "$c" ]; then gyp="$c"; break; fi
+  done
+  if [ -z "$gyp" ]; then
+    warn "未找到 npm 自带的 node-gyp；跳过 Node 头文件预下载"
+    return 0
+  fi
+  info "下载 Node 头文件（node-gyp install → ~/.cache/node-gyp）..."
+  if ! node "$gyp" install >>"$LOG_FILE" 2>&1; then
+    warn "默认源下载 Node 头文件失败，改用 npmmirror 镜像重试"
+    node "$gyp" install --dist-url=https://npmmirror.com/mirrors/node >>"$LOG_FILE" 2>&1 || return 1
+  fi
+  if patch_cached_common_gypi; then
+    ok "Node 头文件就绪（common.gypi 已补 android_ndk_path）"
+  else
+    warn "未找到可修补的 common.gypi（node-pty 若报 android_ndk_path 将再试）"
+  fi
+}
+
+if command -v clang++ >/dev/null 2>&1; then
+  export CC=clang CXX=clang++
+fi
+prepare_node_gyp || warn "Node 头文件准备失败（node-pty 编译可能失败，详见 $LOG_FILE）"
+
+run_npm_install() {
+  ( export CFLAGS="-target $TARGET" CXXFLAGS="-target $TARGET" \
+           CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-2}"; \
+    npm install -g "@deepseek-ai/dsh@$DSH_VERSION" \
+      --allow-scripts="$NPM_ALLOW_PKGS" \
+      --foreground-scripts --no-audit --no-fund 2>&1 | tee -a "$LOG_FILE"; \
+    exit "${PIPESTATUS[0]}" )
+}
+if ! run_npm_install; then
+  warn "首次 npm install 失败，检查 common.gypi 后重试一次"
+  patch_cached_common_gypi || true
+  run_npm_install || die "npm 安装失败；查看 $LOG_FILE（常见原因：koffi/node-pty 编译缺工具链、网络中断、磁盘不足）"
 fi
 ok "npm install 完成"
 
@@ -232,6 +307,17 @@ if (bad.length) {
 console.log(`版本一致: @deepseek-ai/dsh@${target}，全部 dsh-* 子包同版本`);
 NODE
 ok "包树校验通过"
+
+# 原生模块必须真的编译出来：npm 拦截安装脚本时不会报错、只 warn，运行时才炸
+KOFFI_NODE="$(find "$DSH_DIR" -maxdepth 8 -type f -path '*/koffi/build/koffi/*/koffi.node' -print 2>/dev/null | head -n 1 || true)"
+[ -n "$KOFFI_NODE" ] || die "未找到 koffi 编译产物 koffi.node（npm 未执行 koffi 的 install 脚本：需要 --allow-scripts，详见 $LOG_FILE）"
+ok "koffi 原生模块: ${KOFFI_NODE#"$NPM_ROOT"/}"
+PTY_NODE="$(find "$DSH_DIR" -maxdepth 8 -type f -path '*/node-pty/build/Release/pty.node' -print 2>/dev/null | head -n 1 || true)"
+if [ -z "$PTY_NODE" ]; then
+  PTY_NODE="$(find "$DSH_DIR" -maxdepth 8 -type f -path '*/node-pty/prebuilds/android-arm64/pty.node' -print 2>/dev/null | head -n 1 || true)"
+fi
+[ -n "$PTY_NODE" ] || die "未找到 node-pty 编译产物 pty.node（node-pty 安装脚本被拦截或 node-gyp 编译失败，查看 $LOG_FILE）"
+ok "node-pty 原生模块: ${PTY_NODE#"$NPM_ROOT"/}"
 
 # ---------------------------------------------------------------- [5/8] 移植层：require-builtin shim
 step "[5/8] 移植层：替换 node-addon-require-builtin 为 JS shim（三态校验）"
@@ -399,11 +485,26 @@ if [ -n "$KOFFI_PJ" ]; then
   if node -e 'require(process.argv[1])' "$KOFFI_DIR" >/dev/null 2>"$LOG_DIR/koffi-load.err"; then
     ok "koffi 原生模块可加载（$KOFFI_DIR）"
   else
-    warn "koffi 加载失败: $(head -n 1 "$LOG_DIR/koffi-load.err" 2>/dev/null || true)"
+    errline="$(grep -m1 -E '^(Error|TypeError|ReferenceError):|Cannot find module' "$LOG_DIR/koffi-load.err" 2>/dev/null || true)"
+    [ -n "$errline" ] || errline="$(head -n 1 "$LOG_DIR/koffi-load.err" 2>/dev/null || true)"
+    warn "koffi 加载失败: $errline"
     die "koffi 原生模块不可用（详见 $LOG_DIR/koffi-load.err）"
   fi
 else
   die "未找到 koffi 包，安装不完整"
+fi
+
+if [ -n "${PTY_NODE:-}" ]; then
+  PTY_DIR="${PTY_NODE%/build/Release/pty.node}"
+  PTY_DIR="${PTY_DIR%/prebuilds/*}"
+  if node -e 'require(process.argv[1])' "$PTY_DIR" >/dev/null 2>"$LOG_DIR/node-pty-load.err"; then
+    ok "node-pty 原生模块可加载（$PTY_DIR）"
+  else
+    errline="$(grep -m1 -E '^(Error|TypeError|ReferenceError):|Cannot find module|cannot locate' "$LOG_DIR/node-pty-load.err" 2>/dev/null || true)"
+    [ -n "$errline" ] || errline="$(head -n 1 "$LOG_DIR/node-pty-load.err" 2>/dev/null || true)"
+    warn "node-pty 加载失败: $errline"
+    die "node-pty 原生模块不可用（详见 $LOG_DIR/node-pty-load.err）"
+  fi
 fi
 
 if [ "$SKIP_SMOKE" -eq 1 ]; then

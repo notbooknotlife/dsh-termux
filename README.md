@@ -6,6 +6,28 @@
 > 当前启动器 / 控制菜单已适配 **DSH 0.3.0-rc.3**（`dsh web --host/--port/--no-open`，
 > 局域网直接用 `--host <网卡 IP>`，不再用 caddy / 注入 client.js）。
 
+## dsh0.3 薄移植层安装器（推荐）
+
+`dsh0.3/install.sh` = 官方 npm 原样安装 + 最小 Termux 移植层，默认锁 `0.3.0-rc.3`：
+
+- 锁版本 `npm install -g @deepseek-ai/dsh@0.3.0-rc.3`，并带
+  `--allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty,protobufjs`。
+  **npm 12+ 默认拦截依赖的 install 脚本且只 warn 不报错**：不加这个参数时 koffi / node-pty
+  根本不会编译，直到运行时才报 `Cannot find the native Koffi module`。
+- 安装前预下载 Node 头文件（`node-gyp install`，npmmirror 镜像兜底）并给缓存的
+  `common.gypi` 补 `android_ndk_path`，供 node-pty 编译。
+- 唯一包内改动：`node-addon-require-builtin` → JS shim（sha256 三态校验 + 原文件备份）。
+- 包外启动器 `$PREFIX/bin/dsh-termux` + shell 函数 `dsh`（`--expose-internals`）。
+- `[4/8]` 额外校验 `koffi.node`、`pty.node` 真的存在；`[8/8]` 真实启动 web 探活。
+
+```sh
+git clone https://github.com/notbooknotlife/dsh-termux.git ~/dsh-termux
+cd ~/dsh-termux && bash dsh0.3/install.sh
+```
+
+> 若日志里出现 `npm warn install-scripts ... had install scripts blocked`，说明漏了
+> `--allow-scripts`：重新 `git pull` 后重跑安装器即可（直接 `npm install -g` 不带该参数会复现同样问题）。
+
 DSH 官方文档假设的是普通 Linux；Termux（无传统 root、缺 node-gyp、Android 内核缺
 Landlock/bubblewrap、原生模块需现场编译）无法直接 `npm install -g` 跑起来。
 本仓库把这些 Termux 差异、缺包、编译坑全部封装进 `install`，并附手机端适配。
