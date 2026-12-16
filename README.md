@@ -19,6 +19,9 @@
 - 唯一包内改动：`node-addon-require-builtin` → JS shim（sha256 三态校验 + 原文件备份）。
 - 包外启动器 `$PREFIX/bin/dsh-termux` + shell 函数 `dsh`（`--expose-internals`）。
 - `[4/8]` 额外校验 `koffi.node`、`pty.node` 真的存在；`[8/8]` 真实启动 web 探活。
+- **打开页面需要 token**：DSH 0.3+ 的 web 有访问鉴权，直接访问 `http://127.0.0.1:3080`
+  会返回 **401**（不是故障）；启动后终端会打印一行 `dsh web: http://127.0.0.1:3080/?token=...`，
+  复制整行到浏览器打开即可（用它换到登录 cookie 后，之后可直接访问根路径）。
 
 ```sh
 git clone https://github.com/notbooknotlife/dsh-termux.git ~/dsh-termux

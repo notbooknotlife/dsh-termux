@@ -10,7 +10,15 @@ set -u
 
 PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
 DSH_DIR="${DSH_DIR:-$PREFIX/lib/node_modules/@deepseek-ai/dsh}"
-DSH_BIN="${DSH_BIN:-$PREFIX/bin/dsh}"
+# dsh0.3/install.sh 装的是带 --expose-internals 的包外包装器 dsh-termux；
+# npm 自带的 $PREFIX/bin/dsh 不带该 flag，shim 下启动会失败，优先用它。
+if [ -n "${DSH_BIN:-}" ]; then
+  :
+elif [ -x "$PREFIX/bin/dsh-termux" ]; then
+  DSH_BIN="$PREFIX/bin/dsh-termux"
+else
+  DSH_BIN="$PREFIX/bin/dsh"
+fi
 DSH_CONF="${DSH_HOME:-$HOME/.dsh}"
 WORKSPACE="${DSH_WORKSPACE:-$DSH_CONF/workspace}"
 PIDFILE="$DSH_CONF/dsh-web.pid"
@@ -129,6 +137,14 @@ open_browser(){
   fi
 }
 
+# 读取日志里打印的带 token 入口 URL（start 为启动前的日志行数，只看新增行）
+read_auth_url(){
+  local start="${1:-0}" url=""
+  url="$(tail -n +"$((start + 1))" "$LOGFILE" 2>/dev/null | tr -d '\r' \
+    | grep -oE "https?://[^[:space:]]*[?&]token=[A-Za-z0-9_.~%=-]+" | tail -n 1 || true)"
+  printf '%s' "$url"
+}
+
 # 停止当前 dsh web（只按 server_pid 找到的那个 PID 停，不误杀别的进程）
 stop_server(){
   local pid i=0
@@ -165,6 +181,9 @@ start_server(){
     return 1
   fi
   mkdir -p "$WORKSPACE" "$DSH_CONF"
+  local log_start=0
+  [ -f "$LOGFILE" ] && log_start="$(wc -l < "$LOGFILE" 2>/dev/null || echo 0)"
+  log_start=$((log_start + 0))
   info "启动 dsh web --host $host --port $port --no-open ..."
   # 必须从工作区目录启动：dsh 以 process.cwd() 作为默认 workspace 根。
   (
@@ -181,8 +200,17 @@ start_server(){
     return 1
   fi
   ok "服务已就绪（PID $(cat "$PIDFILE" 2>/dev/null || echo '?')）"
-  echo "  访问地址: ${C_CYA}http://${host}:${port}${C_RST}"
-  [ "$open_after" = "1" ] && open_browser "http://${host}:${port}"
+  local auth_url=""
+  auth_url="$(read_auth_url "$log_start")"
+  if [ -n "$auth_url" ]; then
+    # DSH 0.3+ 有访问鉴权：根路径裸访问会 401，必须先用日志里打印的 ?token= 地址换 cookie
+    echo "  访问地址（含登录 token）: ${C_CYA}${auth_url}${C_RST}"
+    echo "  说明: 浏览器用上面完整地址打开（换到 cookie 后，之后可直接 http://${host}:${port}）"
+    [ "$open_after" = "1" ] && open_browser "$auth_url"
+  else
+    echo "  访问地址: ${C_CYA}http://${host}:${port}${C_RST}"
+    [ "$open_after" = "1" ] && open_browser "http://${host}:${port}"
+  fi
   return 0
 }
 
@@ -217,11 +245,10 @@ launch_lan(){
       *) warn "已取消。"; return 0 ;;
     esac
   fi
-  start_server "$ip" "$port" 0 || return 1
-  echo "  局域网访问: ${C_CYA}http://${ip}:${port}${C_RST}"
+  start_server "$ip" "$port" 1 || return 1
+  echo "  其它设备: 用上面含 token 的完整地址（同一 Wi-Fi）打开；首次必须带 token，之后 cookie 有效。"
   echo "  本机浏览器也用该地址（服务只绑定在 $ip 上，127.0.0.1 不可用）。"
   echo "  服务在后台常驻；停止请回菜单选 4。"
-  open_browser "http://${ip}:${port}"
 }
 
 cmd_status(){
@@ -235,9 +262,16 @@ cmd_status(){
   host="$(proc_arg "$pid" --host 127.0.0.1)"
   ok "运行中: PID $pid，监听 $host:$port"
   echo "  访问地址: http://${host}:${port}"
+  local auth_url
+  auth_url="$(read_auth_url 0)"
+  if [ -n "$auth_url" ]; then
+    echo "  入口 URL（最近一次启动日志里含 token 的地址）:"
+    echo "    ${C_CYA}${auth_url}${C_RST}"
+    echo "  注: 浏览器首次需用带 token 的地址打开；若显示 401 说明 token 已过期，重选 1/2/3 重启即可。"
+  fi
   case "$host" in
     127.0.0.1|localhost|::1) ;;
-    *) echo "  局域网地址同为: http://${host}:${port}" ;;
+    *) echo "  局域网设备也用同一地址（同一 Wi-Fi 下）" ;;
   esac
   echo "  日志: $LOGFILE"
 }
@@ -254,6 +288,10 @@ cmd_uninstall(){
   stop_server
   [ -d "$DSH_DIR" ] && { rm -rf "$DSH_DIR"; ok "已删除本体 $DSH_DIR"; }
   [ -f "$DSH_BIN" ] && { rm -f "$DSH_BIN"; ok "已删除命令 $DSH_BIN"; }
+  if [ -f "$PREFIX/bin/dsh-termux" ]; then
+    rm -f "$PREFIX/bin/dsh-termux" && ok "已删除启动器 $PREFIX/bin/dsh-termux"
+  fi
+  rm -rf "$HOME/.dsh-termux" 2>/dev/null || true
   if [ -f "$NPMRC_BACKUP" ]; then
     cp -f "$NPMRC_BACKUP" "$NPMRC" && rm -f "$NPMRC_BACKUP" && ok "已还原 .npmrc"
   fi

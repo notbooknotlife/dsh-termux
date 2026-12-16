@@ -515,6 +515,9 @@ if [ "$SKIP_SMOKE" -eq 1 ]; then
   warn "已指定 --skip-smoke，跳过 web 启动验证"
 else
   SMOKE_LOG="$LOG_DIR/smoke-$(date +%Y%m%d-%H%M%S).log"
+  SMOKE_JAR="$LOG_DIR/smoke-cookies.txt"
+  SMOKE_INDEX="$LOG_DIR/smoke-index.html"
+  rm -f "$SMOKE_JAR" "$SMOKE_INDEX"
   SMOKE_PORT="$(node -e '
 const net = require("net");
 const s = net.createServer();
@@ -525,13 +528,30 @@ s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => proce
   ( cd "$WORKSPACE" && exec "$BIN_DIR/dsh-termux" web --host 127.0.0.1 --port "$SMOKE_PORT" --no-open >"$SMOKE_LOG" 2>&1 ) &
   SMOKE_PID=$!
   HTTP_CODE=""
+  CODE_TOKEN=""
+  AUTH_URL=""
+  UI_OK=0
   i=0
   while [ "$i" -lt 60 ]; do
     kill -0 "$SMOKE_PID" 2>/dev/null || break
-    HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:$SMOKE_PORT/" 2>/dev/null || true)"
-    case "$HTTP_CODE" in
-      200|301|302|303|307|308) break ;;
-    esac
+    # DSH 0.3+ 的 web 有访问鉴权：直接 GET / 只会得到 401（页面本身没坏）。
+    # 启动日志会打印带 ?token= 的一次性入口 URL：用它换浏览器 cookie（303 + Set-Cookie），
+    # 再带着 cookie 访问根路径，返回 200 且是 HTML 才算真正就绪。
+    AUTH_URL="$(tr -d '\r' <"$SMOKE_LOG" 2>/dev/null | grep -oE "https?://[^[:space:]]*[?&]token=[A-Za-z0-9_.~%=-]+" | head -n 1 || true)"
+    if [ -n "$AUTH_URL" ]; then
+      CODE_TOKEN="$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 -c "$SMOKE_JAR" "$AUTH_URL" 2>/dev/null || true)"
+      HTTP_CODE="$(curl -s -o "$SMOKE_INDEX" -w '%{http_code}' --max-time 3 -b "$SMOKE_JAR" "http://127.0.0.1:$SMOKE_PORT/" 2>/dev/null || true)"
+      if [ "$HTTP_CODE" = "200" ] && grep -qiE '<!doctype|<html' "$SMOKE_INDEX" 2>/dev/null; then
+        UI_OK=1
+        break
+      fi
+    else
+      # 兼容不带 token 鉴权的旧版本：看根路径是否直接给 200/3xx
+      HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:$SMOKE_PORT/" 2>/dev/null || true)"
+      case "$HTTP_CODE" in
+        200|301|302|303|307|308) UI_OK=1; break ;;
+      esac
+    fi
     i=$((i + 1))
     sleep 1
   done
@@ -541,14 +561,22 @@ s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => proce
   sleep 0.3
   kill -9 "$SMOKE_PID" 2>/dev/null || true
   wait "$SMOKE_PID" 2>/dev/null || true
-  case "$HTTP_CODE" in
-    200|301|302|303|307|308) ok "web 探活成功（HTTP $HTTP_CODE）" ;;
-    *)
-      warn "web 冒烟失败（HTTP=${HTTP_CODE:-无响应}），日志末尾:"
-      tail -n 25 "$SMOKE_LOG" >&2 || true
-      die "DSH 启动失败，请先排障；安装日志: $LOG_FILE"
-      ;;
-  esac
+  if [ "$UI_OK" -eq 1 ]; then
+    if [ -n "$CODE_TOKEN" ]; then
+      ok "web 探活成功（入口 token 换票 HTTP $CODE_TOKEN → 带 cookie 访问 HTTP $HTTP_CODE，返回 HTML）"
+    else
+      ok "web 探活成功（HTTP $HTTP_CODE）"
+    fi
+  else
+    if [ -n "$AUTH_URL" ]; then
+      warn "已从日志取到带 token 的入口 URL，但换票/访问未成功（token HTTP=${CODE_TOKEN:-无}，根路径 HTTP=${HTTP_CODE:-无}）"
+    elif [ "$HTTP_CODE" = "401" ] || [ "$HTTP_CODE" = "403" ]; then
+      warn "web 已在监听但返回 HTTP $HTTP_CODE（需要鉴权），且启动日志里没找到 ?token= 入口 URL"
+    fi
+    warn "web 冒烟失败（HTTP=${HTTP_CODE:-无响应}），日志末尾:"
+    tail -n 25 "$SMOKE_LOG" >&2 || true
+    die "DSH 启动失败，请先排障；安装日志: $LOG_FILE"
+  fi
 fi
 
 # ---------------------------------------------------------------- 收尾：记录版本
@@ -564,9 +592,12 @@ NODE
 printf '\n%s===== 安装完成 =====%s\n' "$C_OK" "$C_0"
 cat <<EOF
   dsh 版本 : $DSH_VERSION
-  启动命令 : 新开一个 Termux 会话后执行 `dsh web --no-open`
+  启动命令 : 新开一个 Termux 会话后执行 \`dsh web --no-open\`
              （或立刻在当前会话执行: source ~/.bashrc）
-  本机访问 : http://127.0.0.1:3080
+  打开页面 : 启动后终端会打印一行
+               dsh web: http://127.0.0.1:3080/?token=xxxx
+             复制整行到浏览器打开（带 token 换登录 cookie，只打印一次）。
+             直接访问 http://127.0.0.1:3080 会返回 401，这是 0.3.0 的访问鉴权，不是故障。
   数据目录 : $DSH_HOME
   移植状态 : $MANIFEST   （记录 shim 的上游/产物 sha256，升级时凭它判定重放或冲突）
   安装日志 : $LOG_FILE
