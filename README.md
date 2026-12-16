@@ -19,9 +19,19 @@
 - 唯一包内改动：`node-addon-require-builtin` → JS shim（sha256 三态校验 + 原文件备份）。
 - 包外启动器 `$PREFIX/bin/dsh-termux` + shell 函数 `dsh`（`--expose-internals`）。
 - `[4/8]` 额外校验 `koffi.node`、`pty.node` 真的存在；`[8/8]` 真实启动 web 探活。
+- **pnpm 为可选能力**：`[1/8]` 工具链就绪后检测，没有则 `pkg install -y pnpm`；装失败只警告、
+  不中止主安装（`--skip-pkg` 时只提示）。DSH 本体运行不需要 pnpm，只有 `dsh plugin add/remove`
+  装第三方插件才需要它（桌面版自带 pnpm，Termux 上没有，必须自己装）。
 - **打开页面需要 token**：DSH 0.3+ 的 web 有访问鉴权，直接访问 `http://127.0.0.1:3080`
   会返回 **401**（不是故障）；启动后终端会打印一行 `dsh web: http://127.0.0.1:3080/?token=...`，
   复制整行到浏览器打开即可（用它换到登录 cookie 后，之后可直接访问根路径）。
+- **token 每次启动都会变，但登录态能跨重启保留**：`?token=` 是每个进程随机生成的启动令牌
+  （源码 `dsh-host-authentication-token` 的 `randomBytes`），不持久化；但它换来的签名 Cookie
+  绑定了 `host:port`、有效期默认 30 天，签名密钥持久化在 `~/.dsh` 的凭据里。所以同一浏览器里
+  用带 token 地址登录过一次之后，在同一个 `host:port`（如一直用 `http://127.0.0.1:3080/`）
+  上直接打开裸地址可跨重启复用，桌面快捷方式/书签只需记裸地址即可；一旦换端口、换
+  `localhost`/`127.0.0.1`/局域网 IP、清浏览器 Cookie、超过 30 天或主动退登，就需要重新用带
+  token 的地址登录一次。
 
 ```sh
 git clone https://github.com/notbooknotlife/dsh-termux.git ~/dsh-termux
@@ -82,12 +92,12 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/notbooknotlife/DeepSeek-
 > 只在需要时 `pkg install` 缺失依赖；`npm` 用 `--prefer-offline` 复用缓存；
 > 已装的依赖对应步骤直接跳过。
 
-安装完成后启动：
+安装完成后启动（首次需用带 token 的地址，之后同一浏览器可直接开 3080）：
 
 ```sh
-dsh web
+bash ~/dsh-termux/dshmenu.sh     # 选 1 本机启动（或前台执行 dsh web --no-open）
 ```
-手机浏览器打开 `http://127.0.0.1:3080`，首次使用在 **设置 → 模型** 配置 LLM API Key。
+用终端打印的 `http://127.0.0.1:3080/?token=...` 首次打开，之后同一浏览器可直接用 `http://127.0.0.1:3080/`；首次进入在 **设置 → 模型** 配置 LLM API Key。
 
 ---
 
@@ -100,7 +110,7 @@ dsh web
 | **编译链** | `git curl cmake clang make gcc python binutils pkg-config termux-tools` | 编译 koffi/node-pty 等原生模块 |
 | **运行时** | `nodejs`（自带 npm） | DSH 运行 |
 | **库/头文件** | `libandroid-support`、`libandroid-spawn`、`libandroid-glob` | 提供 `spawn.h` 等 Bionic 缺失的 POSIX 头文件（koffi 编译必需） |
-| **包管理** | `node-gyp`、`pnpm` | node-pty 编译、DSH profile |
+| **包管理** | `node-gyp`、`pnpm` | node-pty 编译；`pnpm` 供 `dsh plugin` 安装第三方插件（可选能力，失败不阻断安装） |
 | **存储** | （可选）`termux-setup-storage` | 如需读写手机存储；默认工作区在 Termux 私有 `~/.dsh/workspace`，无需手机存储 |
 | **DSH 本体** | `npm install -g @deepseek-ai/dsh` | 主程序 |
 | **sharp 运行时** | `@img/sharp-wasm32` + `@emnapi/runtime` | **android-arm64 无 sharp 原生二进制，必须 WASM 兜底** |

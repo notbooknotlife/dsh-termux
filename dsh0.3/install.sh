@@ -122,6 +122,19 @@ else
   ok "工具链齐全"
 fi
 ok "node $(node -v)，npm $(npm -v)"
+# pnpm：dsh plugin 安装/卸载第三方插件时需要，属可选能力，失败不阻断主安装
+if command -v pnpm >/dev/null 2>&1; then
+  ok "pnpm $(pnpm -v)（第三方插件管理可用）"
+elif [ "$SKIP_PKG" -eq 0 ] && command -v pkg >/dev/null 2>&1; then
+  info "安装 pnpm（供 dsh plugin 管理第三方插件）..."
+  if pkg install -y pnpm >>"$LOG_FILE" 2>&1 && command -v pnpm >/dev/null 2>&1; then
+    ok "pnpm $(pnpm -v)"
+  else
+    warn "pnpm 安装失败；dsh plugin 暂不可用，可稍后手动 pkg install -y pnpm"
+  fi
+else
+  warn "未安装 pnpm；dsh plugin 管理第三方插件需要它，可稍后执行 pkg install -y pnpm"
+fi
 # npm 全局目录必须在工具链就绪后再解析：全新 Termux 上 npm 此时才刚被装上
 NPM_ROOT="$(npm root -g 2>/dev/null || true)"
 [ -n "$NPM_ROOT" ] || die "无法获取 npm 全局目录（npm root -g 为空）"
