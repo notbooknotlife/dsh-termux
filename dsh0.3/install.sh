@@ -103,17 +103,21 @@ for p in libandroid-spawn libandroid-support libandroid-glob; do
 done
 if [ "${#missing[@]}" -gt 0 ] || [ "${#lib_missing[@]}" -gt 0 ]; then
   info "缺少: ${missing[*]:-} ${lib_missing[*]:-}"
-  [ "$SKIP_PKG" -eq 1 ] && die "缺少工具链且指定了 --skip-pkg；请先执行: pkg install -y nodejs python clang make cmake binutils pkg-config git curl ${lib_missing[*]:-}"
-  command -v pkg >/dev/null 2>&1 || die "缺少工具链且找不到 pkg 命令"
-  info "执行 pkg install -y nodejs python clang make cmake binutils pkg-config git curl ${lib_missing[*]:-} ..."
-  pkg install -y nodejs python clang make cmake binutils pkg-config git curl "${lib_missing[@]}" >>"$LOG_FILE" 2>&1 \
-    || die "pkg install 失败，详见 $LOG_FILE"
-  missing=()
-  for c in node npm clang cmake make python3 git curl pkg-config ld; do
-    command -v "$c" >/dev/null 2>&1 || missing+=("$c")
-  done
-  [ "${#missing[@]}" -eq 0 ] || die "pkg install 后仍缺少: ${missing[*]}"
-  ok "工具链就绪"
+  if [ "$SKIP_PKG" -eq 1 ]; then
+    [ "${#missing[@]}" -eq 0 ] || die "缺少工具链且指定了 --skip-pkg；请先执行: pkg install -y nodejs python clang make cmake binutils pkg-config git curl ${lib_missing[*]:-}"
+    warn "指定了 --skip-pkg，跳过来自 pkg 的库: ${lib_missing[*]}（若后续原生编译报缺头文件，去掉 --skip-pkg 重跑）"
+  else
+    command -v pkg >/dev/null 2>&1 || die "缺少工具链且找不到 pkg 命令"
+    info "执行 pkg install -y nodejs python clang make cmake binutils pkg-config git curl ${lib_missing[*]:-} ..."
+    pkg install -y nodejs python clang make cmake binutils pkg-config git curl "${lib_missing[@]}" >>"$LOG_FILE" 2>&1 \
+      || die "pkg install 失败，详见 $LOG_FILE"
+    missing=()
+    for c in node npm clang cmake make python3 git curl pkg-config ld; do
+      command -v "$c" >/dev/null 2>&1 || missing+=("$c")
+    done
+    [ "${#missing[@]}" -eq 0 ] || die "pkg install 后仍缺少: ${missing[*]}"
+    ok "工具链就绪"
+  fi
 else
   ok "工具链齐全"
 fi
