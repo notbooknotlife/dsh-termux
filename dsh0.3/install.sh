@@ -12,7 +12,7 @@
 #      npm 升级重装不会和它抢文件
 #   4. 任何一步失败 → 非零退出；最后起一次真实 web 做冒烟，而不是只看"装完"
 #
-# 用法: bash install.sh [--version <精确版本>] [--skip-pkg] [--skip-smoke]
+# 用法: bash install.sh [--version <精确版本>] [--skip-pkg] [--skip-smoke] [--no-start]
 # ============================================================================
 set -euo pipefail
 
@@ -20,6 +20,7 @@ DEFAULT_VERSION="0.3.0-rc.3"
 DSH_VERSION="${DSH_VERSION:-$DEFAULT_VERSION}"
 SKIP_PKG=0
 SKIP_SMOKE=0
+START_AFTER=1
 
 usage() {
   cat <<'EOF'
@@ -29,6 +30,7 @@ usage() {
   --version <ver>   指定 DSH 精确版本（默认 0.3.0-rc.3）
   --skip-pkg        缺少工具链时不自动执行 pkg install
   --skip-smoke      跳过最后的 web 冒烟测试（不推荐）
+  --no-start        安装完不自动启动服务（只安装，之后输入 dsh 手动启动）
   -h, --help        显示本帮助
 EOF
 }
@@ -40,6 +42,7 @@ while [ $# -gt 0 ]; do
       DSH_VERSION="$2"; shift 2 ;;
     --skip-pkg) SKIP_PKG=1; shift ;;
     --skip-smoke) SKIP_SMOKE=1; shift ;;
+    --no-start) START_AFTER=0; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "未知参数: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -56,6 +59,7 @@ if [ -z "${PREFIX:-}" ] || [ ! -d "${PREFIX:-/nonexistent}" ]; then
   exit 1
 fi
 : "${HOME:?HOME 未设置}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 
 STATE_DIR="$HOME/.dsh-termux"
 PORT_DIR="$STATE_DIR/port"
@@ -83,6 +87,33 @@ sha256_of() {
   node -e 'const fs=require("fs"),c=require("crypto");process.stdout.write(c.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' "$1"
 }
 
+# 升级/重装前停掉正在运行的 dsh web（按 /proc cmdline 识别，只碰 DSH 自己）
+stop_running_dsh_web() {
+  local d p cmd pids="" i=0 still=0
+  for d in /proc/[0-9]*; do
+    p="${d#/proc/}"; [ -r "$d/cmdline" ] || continue
+    cmd="$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null || true)"
+    case "$cmd" in *"/@deepseek-ai/dsh/lib/bin.js"*" web"*) pids="$pids $p" ;; esac
+  done
+  [ -n "$pids" ] || return 0
+  for p in $pids; do kill -TERM "$p" 2>/dev/null || true; done
+  while [ "$i" -lt 25 ]; do
+    still=0
+    for p in $pids; do
+      if kill -0 "$p" 2>/dev/null; then still=1; break; fi
+    done
+    [ "$still" = 0 ] && break
+    sleep 0.2
+    i=$((i + 1))
+  done
+  for p in $pids; do
+    if kill -0 "$p" 2>/dev/null; then kill -KILL "$p" 2>/dev/null || true; fi
+  done
+  rm -f "${DSH_HOME:-$HOME/.dsh}/dsh-web.pid" "${DSH_HOME:-$HOME/.dsh}/dsh-web.access" 2>/dev/null || true
+  ok "已停止正在运行的旧 DSH 服务（PID:$pids）"
+  return 0
+}
+
 DSH_HOME="${DSH_HOME:-$HOME/.dsh}"
 WORKSPACE="${DSH_WORKSPACE:-$DSH_HOME/workspace}"
 BIN_DIR="$PREFIX/bin"
@@ -90,8 +121,8 @@ BIN_DIR="$PREFIX/bin"
 info "日志: $LOG_FILE"
 info "目标版本: @deepseek-ai/dsh@$DSH_VERSION"
 
-# ---------------------------------------------------------------- [1/8] 工具链
-step "[1/8] 检查 Termux 工具链"
+# ---------------------------------------------------------------- [1/9] 工具链
+step "[1/9] 检查 Termux 工具链"
 missing=()
 for c in node npm clang cmake make python3 git curl pkg-config ld; do
   command -v "$c" >/dev/null 2>&1 || missing+=("$c")
@@ -141,8 +172,8 @@ NPM_ROOT="$(npm root -g 2>/dev/null || true)"
 DSH_DIR="$NPM_ROOT/@deepseek-ai/dsh"
 info "npm 全局目录: $NPM_ROOT"
 
-# ---------------------------------------------------------------- [2/8] 版本与 engines 预检
-step "[2/8] 预检目标版本与 Node engines"
+# ---------------------------------------------------------------- [2/9] 版本与 engines 预检
+step "[2/9] 预检目标版本与 Node engines"
 META="$CACHE_DIR/dsh-$DSH_VERSION.json"
 if ! curl -fsSL --retry 2 --max-time 30 "https://registry.npmjs.org/@deepseek-ai/dsh/$DSH_VERSION" -o "$META" 2>/dev/null; then
   curl -fsSL --retry 2 --max-time 30 "https://registry.npmmirror.com/@deepseek-ai/dsh/$DSH_VERSION" -o "$META" 2>/dev/null \
@@ -205,8 +236,10 @@ NODE
 eng_msg="$(check_engines "$ENGINES_NODE" "$(node -v)")" || die "Node 版本不满足目标版本要求"
 ok "$eng_msg"
 
-# ---------------------------------------------------------------- [3/8] npm 安装
-step "[3/8] 安装 @deepseek-ai/dsh@$DSH_VERSION（含 koffi / node-pty 现场编译，5~20 分钟）"
+# ---------------------------------------------------------------- [3/9] npm 安装
+step "[3/9] 安装 @deepseek-ai/dsh@$DSH_VERSION（含 koffi / node-pty 现场编译，5~20 分钟）"
+# 替换程序文件前先停掉旧服务，避免运行中的进程占着已被替换的包
+stop_running_dsh_web
 case "$(uname -m)" in
   aarch64|arm64) TARGET="aarch64-linux-android30" ;;
   armv7l|armv8l) TARGET="armv7a-linux-androideabi30" ;;
@@ -292,8 +325,8 @@ if ! run_npm_install; then
 fi
 ok "npm install 完成"
 
-# ---------------------------------------------------------------- [4/8] 包树完整性校验
-step "[4/8] 校验安装结果（版本精确一致、无旧版本残留）"
+# ---------------------------------------------------------------- [4/9] 包树完整性校验
+step "[4/9] 校验安装结果（版本精确一致、无旧版本残留）"
 node - "$NPM_ROOT" "$DSH_VERSION" <<'NODE' || die "包树校验失败（见上方输出）"
 const fs = require('fs'), path = require('path');
 const [root, target] = process.argv.slice(2);
@@ -336,8 +369,8 @@ fi
 [ -n "$PTY_NODE" ] || die "未找到 node-pty 编译产物 pty.node（node-pty 安装脚本被拦截或 node-gyp 编译失败，查看 $LOG_FILE）"
 ok "node-pty 原生模块: ${PTY_NODE#"$NPM_ROOT"/}"
 
-# ---------------------------------------------------------------- [5/8] 移植层：require-builtin shim
-step "[5/8] 移植层：替换 node-addon-require-builtin 为 JS shim（三态校验）"
+# ---------------------------------------------------------------- [5/9] 移植层：require-builtin shim
+step "[5/9] 移植层：替换 node-addon-require-builtin 为 JS shim（三态校验）"
 SHIM_TPL="$PORT_DIR/require-builtin-shim.js"
 cat >"$SHIM_TPL" <<'EOF'
 'use strict';
@@ -426,8 +459,8 @@ case "$shim_state" in
   SKIP*)     ok "shim 已是最新（幂等跳过）" ;;
 esac
 
-# ---------------------------------------------------------------- [6/8] 包外文件：wrapper + shell 集成
-step "[6/8] 写入包外启动器与 shell 集成"
+# ---------------------------------------------------------------- [6/9] 包外文件：wrapper + shell 集成
+step "[6/9] 写入包外启动器与 shell 集成"
 write_if_changed() { # $1=src $2=dst $3=mode
   if [ -f "$2" ] && [ "$(sha256_of "$1")" = "$(sha256_of "$2")" ]; then
     ok "$2 已是最新"
@@ -446,12 +479,32 @@ exec "$BIN_DIR/node" --expose-internals "$NPM_ROOT/@deepseek-ai/dsh/lib/bin.js" 
 EOF
 write_if_changed "$PORT_DIR/dsh-termux" "$BIN_DIR/dsh-termux" 755
 
+# 控制菜单/启动器：随安装器一起安装到 ~/.dsh-termux/launcher.sh，
+# 入口 dsh-launcher 不依赖仓库目录，仓库移动/删除后仍可用
+LAUNCHER_SRC="$SCRIPT_DIR/launcher.sh"
+[ -f "$LAUNCHER_SRC" ] || die "缺少 $LAUNCHER_SRC；请 git pull 或完整 clone 仓库后重跑安装器"
+write_if_changed "$LAUNCHER_SRC" "$STATE_DIR/launcher.sh" 755
+
+cat >"$PORT_DIR/dsh-launcher" <<EOF
+#!$BIN_DIR/sh
+# generated by dsh0.3/install.sh — 控制菜单/启动器入口
+exec "$BIN_DIR/bash" "$STATE_DIR/launcher.sh" "\$@"
+EOF
+write_if_changed "$PORT_DIR/dsh-launcher" "$BIN_DIR/dsh-launcher" 755
+
 cat >"$PORT_DIR/dshrc.sh" <<'EOF'
 # dsh-termux shell 集成（由 dsh0.3/install.sh 生成）
 # 目的：让 `dsh` 永远走 dsh-termux 包装器（带 --expose-internals），
+# 无参数时打开控制菜单（dsh-launcher），带参数时原样透传。
 # 不覆盖 npm 管理的 $PREFIX/bin/dsh。
-if command -v dsh-termux >/dev/null 2>&1; then
-  dsh() { command dsh-termux "$@"; }
+if command -v dsh-launcher >/dev/null 2>&1 && command -v dsh-termux >/dev/null 2>&1; then
+  dsh() {
+    if [ "$#" -eq 0 ]; then
+      command dsh-launcher
+    else
+      command dsh-termux "$@"
+    fi
+  }
 fi
 EOF
 write_if_changed "$PORT_DIR/dshrc.sh" "$STATE_DIR/dshrc.sh" 644
@@ -463,8 +516,24 @@ else
   ok "已在 ~/.bashrc 追加 dsh-termux 引用"
 fi
 
-# ---------------------------------------------------------------- [7/8] 工作区合并
-step "[7/8] 工作区与 profile patch（只合并缺失项，不覆盖用户内容）"
+# 启动器配置只在不存在时生成；升级不覆盖用户用菜单 3 改过的 PORT
+if [ -f "$STATE_DIR/launcher.conf" ]; then
+  ok "保留已有启动器配置: $STATE_DIR/launcher.conf"
+else
+  cat >"$STATE_DIR/launcher.conf" <<EOF
+# dsh-launcher 配置（安装器首次生成；端口变更会更新 PORT，升级不覆盖）
+PORT=${DSH_PORT:-3080}
+HOST=127.0.0.1
+REPO_URL=https://github.com/notbooknotlife/dsh-termux.git
+REPO_BRANCH=main
+REPO_DIR=$HOME/dsh-termux
+COOKIE_DAYS=30
+EOF
+  ok "已写入启动器配置: $STATE_DIR/launcher.conf"
+fi
+
+# ---------------------------------------------------------------- [7/9] 工作区合并
+step "[7/9] 工作区与 profile patch（只合并缺失项，不覆盖用户内容）"
 mkdir -p "$DSH_HOME" "$WORKSPACE" "$DSH_HOME/profiles/web"
 PATCH="$DSH_HOME/profiles/web/cordis.patch.yml"
 if grep -qE '^[[:space:]]*(- )?id:[[:space:]]*fs-sandbox' "$PATCH" 2>/dev/null; then
@@ -494,8 +563,8 @@ else
 fi
 ok "工作区: $WORKSPACE"
 
-# ---------------------------------------------------------------- [8/8] 冒烟验证
-step "[8/8] 冒烟验证（真实启动 web + 探活 + koffi 加载）"
+# ---------------------------------------------------------------- [8/9] 冒烟验证
+step "[8/9] 冒烟验证（真实启动 web + 探活 + koffi 加载）"
 KOFFI_PJ="$(find "$NPM_ROOT" -maxdepth 8 -type f -path '*/koffi/package.json' -print 2>/dev/null | head -n 1 || true)"
 if [ -n "$KOFFI_PJ" ]; then
   KOFFI_DIR="${KOFFI_PJ%/package.json}"
@@ -602,15 +671,39 @@ j.updatedAt = new Date().toISOString();
 fs.writeFileSync(m, JSON.stringify(j, null, 2) + '\n');
 NODE
 
+# ---------------------------------------------------------------- [9/9] 自动启动并保存 token
+step "[9/9] 启动服务并保存 token"
+AUTO_START_OK=0
+if [ "$START_AFTER" -eq 0 ]; then
+  warn "已指定 --no-start，跳过自动启动；之后输入 dsh 打开控制菜单"
+elif [ -x "$BIN_DIR/dsh-launcher" ]; then
+  if "$BIN_DIR/dsh-launcher" start; then
+    AUTO_START_OK=1
+    ok "已后台启动 DSH，入口地址已保存到 $DSH_HOME/dsh-web.access"
+  else
+    warn "自动启动失败（端口 ${DSH_PORT:-3080} 可能被占用）；安装已完成，可稍后输入 dsh 手动启动，或在菜单 3 改端口"
+  fi
+else
+  warn "未找到 dsh-launcher，跳过自动启动"
+fi
+
 printf '\n%s===== 安装完成 =====%s\n' "$C_OK" "$C_0"
 cat <<EOF
   dsh 版本 : $DSH_VERSION
-  启动命令 : 新开一个 Termux 会话后执行 \`dsh web --no-open\`
-             （或立刻在当前会话执行: source ~/.bashrc）
-  打开页面 : 启动后终端会打印一行
-               dsh web: http://127.0.0.1:3080/?token=xxxx
-             复制整行到浏览器打开（带 token 换登录 cookie，只打印一次）。
-             直接访问 http://127.0.0.1:3080 会返回 401，这是 0.3.0 的访问鉴权，不是故障。
+  控制菜单 : 输入 dsh（无参数）打开菜单；参数透传，如 dsh web --no-open
+  后台控制 : dsh-launcher start | stop | status | url | token-update | check-update
+  端口配置 : $STATE_DIR/launcher.conf（菜单 3 修改，升级不覆盖）
+EOF
+if [ "$AUTO_START_OK" -eq 1 ]; then
+  ACCESS_URL="$(sed -n 's/^url=//p' "$DSH_HOME/dsh-web.access" 2>/dev/null | tail -n 1 || true)"
+  cat <<EOF
+  当前入口 : $ACCESS_URL
+             Token 仅本次服务进程有效（重启即换）；用该地址打开后登录 Cookie 30 天
+  访问说明 : 之后同一浏览器可直接打开 http://127.0.0.1:${DSH_PORT:-3080}/ ；
+             不带登录 Cookie 直接访问根路径会返回 401，属 0.3 的访问鉴权，不是故障
+EOF
+fi
+cat <<EOF
   数据目录 : $DSH_HOME
   移植状态 : $MANIFEST   （记录 shim 的上游/产物 sha256，升级时凭它判定重放或冲突）
   安装日志 : $LOG_FILE

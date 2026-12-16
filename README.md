@@ -17,21 +17,31 @@
 - 安装前预下载 Node 头文件（`node-gyp install`，npmmirror 镜像兜底）并给缓存的
   `common.gypi` 补 `android_ndk_path`，供 node-pty 编译。
 - 唯一包内改动：`node-addon-require-builtin` → JS shim（sha256 三态校验 + 原文件备份）。
-- 包外启动器 `$PREFIX/bin/dsh-termux` + shell 函数 `dsh`（`--expose-internals`）。
-- `[4/8]` 额外校验 `koffi.node`、`pty.node` 真的存在；`[8/8]` 真实启动 web 探活。
-- **pnpm 为可选能力**：`[1/8]` 工具链就绪后检测，没有则 `pkg install -y pnpm`；装失败只警告、
+- 包外启动器 `$PREFIX/bin/dsh-termux` + 控制菜单 `$PREFIX/bin/dsh-launcher` + shell 函数 `dsh`
+  （无参数进菜单，带参数透传 `dsh-termux`）；启动器脚本安装在 `~/.dsh-termux/launcher.sh`，
+  不依赖仓库目录。
+- `[4/9]` 额外校验 `koffi.node`、`pty.node` 真的存在；`[8/9]` 在随机端口做真实 web 冒烟；
+  `[9/9]` 冒烟通过后自动后台启动（端口取 `launcher.conf`，默认 3080），把本次带 token 的
+  入口地址保存到 `~/.dsh/dsh-web.access` 并打印；启动失败只警告、不影响安装结果
+  （`--no-start` 可跳过自动启动）。
+- 升级重跑时：先停掉正在运行的旧 DSH 服务再执行 `npm install`；`launcher.conf` 已存在则原样保留
+  （端口不会被覆盖）；`dsh-termux` / `launcher.sh` / `dshrc.sh` 内容没变则跳过重写。
+- **pnpm 为可选能力**：`[1/9]` 工具链就绪后检测，没有则 `pkg install -y pnpm`；装失败只警告、
   不中止主安装（`--skip-pkg` 时只提示）。DSH 本体运行不需要 pnpm，只有 `dsh plugin add/remove`
   装第三方插件才需要它（桌面版自带 pnpm，Termux 上没有，必须自己装）。
-- **打开页面需要 token**：DSH 0.3+ 的 web 有访问鉴权，直接访问 `http://127.0.0.1:3080`
-  会返回 **401**（不是故障）；启动后终端会打印一行 `dsh web: http://127.0.0.1:3080/?token=...`，
-  复制整行到浏览器打开即可（用它换到登录 cookie 后，之后可直接访问根路径）。
-- **token 每次启动都会变，但登录态能跨重启保留**：`?token=` 是每个进程随机生成的启动令牌
-  （源码 `dsh-host-authentication-token` 的 `randomBytes`），不持久化；但它换来的签名 Cookie
-  绑定了 `host:port`、有效期默认 30 天，签名密钥持久化在 `~/.dsh` 的凭据里。所以同一浏览器里
-  用带 token 地址登录过一次之后，在同一个 `host:port`（如一直用 `http://127.0.0.1:3080/`）
-  上直接打开裸地址可跨重启复用，桌面快捷方式/书签只需记裸地址即可；一旦换端口、换
-  `localhost`/`127.0.0.1`/局域网 IP、清浏览器 Cookie、超过 30 天或主动退登，就需要重新用带
-  token 的地址登录一次。
+- **打开页面需要 token，但登录态跨重启保留**：DSH 0.3+ 的 web 有访问鉴权，直接访问
+  `http://127.0.0.1:3080` 在没有登录 Cookie 时返回 **401**（不是故障）。每次启动进程会生成新的
+  `?token=`，由启动器写入 `~/.dsh/dsh-web.access` 并打印；用这个完整地址在浏览器打开一次后，
+  服务端会种下绑定 `host:port` 的签名 Cookie（默认 **30 天**，签名密钥持久化在 `~/.dsh`），
+  **服务重启后同一浏览器直接开 `http://127.0.0.1:3080/` 仍然有效**。
+  - token 本身只对当前进程有效（重启即换）；菜单底部显示的 `Token 有效期：剩余 N 天`
+    是从本次启动时刻起算的 30 天窗口（`dsh-web.access` 的 `expires_at`），到期后重新用最新
+    入口地址打开一次即可再获得 30 天 Cookie。
+  - 换端口、换 `127.0.0.1`/`localhost`/局域网 IP、换浏览器、无痕、清 Cookie、主动退登、
+    删过 `~/.dsh` 时会再次 401，需要用最新入口地址重新登录。
+  - 取最新入口地址：`dsh-launcher url`（或 `dsh-launcher status`），菜单 `1 启动`（已运行时
+    会显示当前地址）、菜单 `4 Token 更新`（重启换新 token，但不打印地址），或
+    `grep "?token=" ~/.dsh/dsh-web.log | tail -1`。
 
 ```sh
 git clone https://github.com/notbooknotlife/dsh-termux.git ~/dsh-termux
@@ -92,12 +102,17 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/notbooknotlife/DeepSeek-
 > 只在需要时 `pkg install` 缺失依赖；`npm` 用 `--prefer-offline` 复用缓存；
 > 已装的依赖对应步骤直接跳过。
 
-安装完成后启动（首次需用带 token 的地址，之后同一浏览器可直接开 3080）：
+安装器收尾会自动后台启动（可加 `--no-start` 跳过），打印带 token 的入口地址并尝试打开浏览器；
+之后：
 
 ```sh
-bash ~/dsh-termux/dshmenu.sh     # 选 1 本机启动（或前台执行 dsh web --no-open）
+source ~/.bashrc     # 首次安装后让 dsh 函数生效；重开会话也可
+dsh                  # 打开控制菜单：1 启动 / 2 关闭 / 3 端口变更 / 4 Token 更新 / 5 检查更新 / 6 卸载 / 0 退出
 ```
-用终端打印的 `http://127.0.0.1:3080/?token=...` 首次打开，之后同一浏览器可直接用 `http://127.0.0.1:3080/`；首次进入在 **设置 → 模型** 配置 LLM API Key。
+
+菜单底部固定显示当前 `DSH 版本`、运行状态、`Token 有效期：剩余 N 天`。首次进入页面在 **设置 → 模型**
+配置 LLM API Key；之后同一浏览器可直接打开 `http://127.0.0.1:3080/`（Cookie 30 天）。
+子命令：`dsh-launcher start|stop|status|url|token-update|check-update|kill-all`。
 
 ---
 
@@ -124,7 +139,7 @@ bash ~/dsh-termux/dshmenu.sh     # 选 1 本机启动（或前台执行 dsh web 
 | 命令 | 说明 |
 |------|------|
 | `install` | 完整安装（自动装依赖/编译/装 DSH/打补丁/验证） |
-| `serve [--host <具体本机IP>] [--port]` | 启动 Web UI（0.3.0 拒绝 `0.0.0.0`；局域网用具体 `wlan` IP，或直接用菜单选项 3） |
+| `serve [--host <具体本机IP>] [--port]` | 旧部署脚本的启动命令（0.3.0 拒绝 `0.0.0.0`；局域网用具体 `wlan` IP，`dsh0.3` 下用 `dsh-launcher start --host <IP>`） |
 | `doctor` | 环境自检（node/编译链/DSH 是否就绪） |
 | `status` | 查看服务/进程状态 |
 | `mobile` | 重新生成手机端 UI 适配资源到 `~/.dsh-mobile` |
@@ -144,63 +159,86 @@ bash ~/dsh-termux/dshmenu.sh     # 选 1 本机启动（或前台执行 dsh web 
 | **`~/.dsh/workspace`** | DSH 的工作区根（fs-sandbox 默认目录） | DSH Web UI 读写文件都在这里，便于删除、不散到手机存储。可用 `DSH_WORKSPACE` 覆盖。 |
 | **`~/.dsh/profiles/web/cordis.patch.yml`** | DSH 设置面板的 patch 配置（cwd 指向 workspace） | DSH 启动必需的 profile 配置。 |
 | **`~/.dsh-mobile/`** | 手机端 UI 适配资源 | 手机浏览器注入用：`mobile.css`(样式)、`dsh-mobile.user.js`(Tampermonkey)、`bookmarklet.txt`(书签)。**一键安装会从 GitHub 自动下载**，无需 clone。 |
-| **`~/.dsh/dshmenu.sh`** | DSH 交互控制菜单脚本 | 让 `dsh`(无参数) 弹出：本机启动 / 自定义端口 / 局域网启动 / 停止 / 状态 / 卸载 的菜单。 |
-| **`~/.dsh/dshrc.sh`** | shell 集成片段（定义 `dsh` 函数） | 让 `dsh` 无参数弹菜单、带参数走原生。由 install 自动 source 进 `~/.bashrc`。 |
-| **`~/.bashrc` 追加的一行** | `source ~/.dsh/dshrc.sh` | 每次开 Termux 自动启用 dsh 控制菜单。幂等，不会重复添加。 |
-| **`~/.npmrc`** | npm 配置(registry/镜像/超时) | 安装 DSH 时的网络配置，安装前会先备份为 `.npmrc.dsh.bak`，卸载可还原。 |
+| **`~/.dsh-termux/launcher.sh`** | 控制菜单 / 启动器脚本 | 由安装器复制，脱离仓库目录也能用（`dsh` / `dsh-launcher` 都指向它）。 |
+| **`~/.dsh-termux/launcher.conf`** | 启动器持久配置 | 首次安装生成 `PORT=3080` / `HOST=127.0.0.1` / 仓库地址 / `COOKIE_DAYS=30`；菜单 3 改端口写这里，升级不覆盖。 |
+| **`~/.dsh-termux/dshrc.sh`** | shell 集成片段（定义 `dsh` 函数） | `dsh` 无参数打开控制菜单，带参数透传 `dsh-termux`。由安装器自动 source 进 `~/.bashrc`。 |
+| **`~/.dsh/dsh-web.access`** | 本次启动的运行态 | 保存带 token 的入口地址、`host/port/pid/issued_at/expires_at`（600 权限）；停止服务时删除，每次启动重写。 |
+| **`~/.dsh/dsh-web.pid`、`dsh-web.log`** | 运行态与日志 | PID 缓存（判断运行以 `/proc` 真实进程为准）；服务日志追加写入。 |
+| **`$PREFIX/bin/dsh-termux`、`dsh-launcher`** | 包外命令入口 | `dsh-termux` 以 `--expose-internals` 启动官方入口；`dsh-launcher` 进入控制菜单/子命令。不占 npm 的 `dsh` bin。 |
+| **`~/.bashrc` 追加的三行** | 注释 + `export DSH_HOME` + `source ~/.dsh-termux/dshrc.sh` | 每次开 Termux 自动启用 `dsh` 控制菜单。幂等，不会重复添加。 |
+| **`~/.npmrc`** | npm 配置(registry/镜像/超时) | 旧版部署脚本用；安装前会先备份为 `.npmrc.dsh.bak`，卸载可还原。 |
 
 > **为什么放在 `~/.dsh` / `~/.dsh-mobile` 而不是手机存储**：① 删除方便（`rm -rf`）；② 与 DSH 本体一致，数据不散溢；③ 卸载脚本能统一清理。
 
 ---
 
-## DSH 控制菜单（dshmenu）
+## DSH 控制菜单（dsh-launcher）
 
-安装后输入 **`dsh`**（不带参数）弹出交互式控制菜单（适配 DSH 0.3.0+）：
+安装完成后在交互式 Termux 会话输入 **`dsh`**（不带参数）或 `dsh-launcher` 打开：
 
 ```
 ──────────────────────────────────────────
-  DSH 控制菜单（适配 DSH 0.3.0+）
+  DSH 控制菜单
 ──────────────────────────────────────────
-  1) 本机启动        127.0.0.1:3080
-  2) 自定义端口启动  127.0.0.1:<端口>
-  3) 局域网启动      --host <局域网 IP>
-  4) 停止服务
-  5) 查看状态
-  6) 完全卸载
-  0) 退出
+  1) 启动
+  2) 关闭
+  3) 端口变更
+  4) Token 更新
+  5) 检查更新
+  6) 卸载
+  0) 终止所有进程并退出
+──────────────────────────────────────────
+  DSH 版本：0.3.0-rc.3
+  状态：运行中 127.0.0.1:3080（PID 12345）
+  Token 有效期：剩余 30 天
 ──────────────────────────────────────────
 ```
+
+未运行时底部显示 `状态：未运行`、`Token 有效期：已失效`；`剩余 N 天` 由本次启动写入
+`~/.dsh/dsh-web.access` 的 `expires_at` 计算（向上取整，1~30 天；已过 30 天显示 `已过期`）。
 
 ### 各选项行为
 
 | 输入 | 行为 |
 |------|------|
-| **1** | 后台常驻启动本机服务 `127.0.0.1:3080`（`--no-open`），探活就绪后自动打开浏览器；pidfile 记录，退出菜单后继续运行 |
-| **2** | 输入端口（1-65535，回车默认 3080）后同选项 1 启动；端口非法会重问；Ctrl-C 返回 |
-| **3** | 取局域网 IP → 风险确认（输入 `y`）→ 端口（默认 3080）→ 若有旧实例先确认停止 → `dsh web --host <局域网IP> --port <端口> --no-open`；服务常驻，本机和局域网都用 `http://<IP>:<端口>` 访问 |
-| **4** | 停止当前 dsh 服务（按 pidfile / 进程命令行定位，只停该 PID，不误杀其它进程） |
-| **5** | 查看运行状态：PID、监听地址/端口、访问地址、日志路径 |
-| **6** | 完全卸载（输入 `y` 确认）：停服务，删本体、`dsh` 命令、`~/.dsh`、`~/.dsh-mobile`、`.bashrc` 引用，还原 `.npmrc` |
-| **0** | 退出菜单（后台服务不受影响） |
+| **1** | 未运行：按 `launcher.conf` 的 `HOST:PORT` 后台启动、保存 token、打印入口地址并打开浏览器；已在运行：不重复启动，显示当前地址与有效期（并尝试打开浏览器） |
+| **2** | 关闭当前用户全部 `dsh web` 实例（含手动启动/前台的），清 pidfile/access，留在菜单 |
+| **3** | 进入子页面显示 `当前端口：3080（监听 127.0.0.1）` 与运行状态；输入新端口并校验（1-65535、不同于当前、未被占用；回车取消）。运行中：先停止 → 写 `launcher.conf` → 用新端口启动并打开浏览器；未运行：只保存新端口，下次启动生效。校验失败不改任何东西 |
+| **4** | 无确认、不显示地址：立即显示「Token 更新中...」→ 停止并用当前 `host/port` 重启 → 「Token 更新成功」→ 自动回到菜单。旧 token 立即失效，有效期重置为 30 天；已登录浏览器的 Cookie 不受影响 |
+| **5** | 只读：`git ls-remote` 对比本地仓库 `~/dsh-termux` 与远端分支 commit，并读取远端 `dsh0.3/install.sh` 的 `DEFAULT_VERSION` 对比本机已装版本；只打印结果与升级命令，不自动改文件/服务 |
+| **6** | 输入 `y` 确认后，用临时脚本卸载：停全部进程 → `npm uninstall -g @deepseek-ai/dsh` → 删 `dsh-termux`/`dsh-launcher`、`~/.dsh-termux`、`~/.dsh`（含工作区/会话/凭据/插件）→ 还原 `.npmrc.dsh.bak` → 清理 `.bashrc` 中本仓库写入的三行 → 退出 |
+| **0** | 停全部 DSH 实例（含子进程，TERM→超时 KILL）、清运行态、退出菜单；不碰 Termux 本身和其它程序 |
 
-### 局域网访问（选项 3）
-dsh 0.2.1+ 拒绝 `0.0.0.0` 等通配监听地址，但允许绑定**具体本机网卡 IP**；0.3.0 的浏览器端也已自带 `randomUuid`。因此局域网不再需要 caddy 反向代理，也不再注入 / 修改 `client.js`：
-- 直接 `dsh web --host <wlan_ip> --port 3080 --no-open`；绑定 IP 本身即可通过 Host 校验，无需 `--trusted-host`（若遇 Host/WebSocket 被拒，可手动加 `--trusted-host <ip>:<port>`）。
-- 其它设备访问 `http://<wlan_ip>:3080`；本机浏览器也用该地址（服务只绑定 wlan 网卡 IP，不监听 `127.0.0.1`）。
-- ⚠ 同一 Wi-Fi/局域网内设备均可访问 DSH（含读写文件、执行命令能力），仅建议在可信网络使用；用完在菜单选 4 停止。
-- 切回本机模式：菜单选 4 停止后选 1 或 2。
+### 子命令（脚本 / 安装器）
 
-### 卸载范围（选项 6）
-完全卸载会清理：**DSH 本体、`dsh` 命令、`~/.dsh`(配置/会话/工作区/menu)、`~/.dsh-mobile`，并移除 `~/.bashrc` 里的 dsh 菜单引用**，并还原 `.npmrc.dsh.bak`。**npm 全局包（pnpm/node-gyp 等）保留**，不会误删环境工具。
+- `dsh-launcher start [--host H] [--port P] [--no-open]`：幂等启动，成功写 `~/.dsh/dsh-web.access` 并打印地址+有效期
+- `dsh-launcher stop | status | url | token-update | check-update | kill-all`
+- 前台直接跑：`dsh web --no-open`（`Ctrl-C` 停止）；非交互 shell（cron/ssh/脚本）请用 `dsh-termux` 或 `dsh-launcher`，`dsh` 函数只在交互式 bash 生效
 
-> 启动命令 `dsh web` 由 install 自动启用（写入 `~/.bashrc`）。若手动 clone 使用，请先 `source ~/.dsh/dshrc.sh`。
+### 局域网访问（命令行）
+
+0.3 拒绝 `0.0.0.0`，只接受具体网卡 IP（`--host <wlan_ip>`）：
+
+```sh
+dsh-launcher start --host 192.168.1.23 --port 3080
+```
+
+其它设备用终端打印的带 token 地址（同一 Wi-Fi）打开。⚠ 同网段设备都能操作 DSH
+（含读写文件/执行命令），只在可信网络使用；用完回到本机：菜单 2 关闭，再菜单 1 按 `launcher.conf` 的本机地址启动。
+
+### 数据安全边界
+
+安装器/升级只替换程序包与 `~/.dsh-termux` 启动器文件，不动 `~/.dsh` 里的会话、凭据、API Key、
+工作区、profile 与已装插件；`cordis.patch.yml` 只补缺失的 fs-sandbox 且先备份；`launcher.conf`
+只在不存在时生成，已有端口不覆盖；shim 遇到上游变化会报 `PATCH_CONFLICT` 并停止修改。
+只有菜单 `6` 经 `y` 确认后才会删除 `~/.dsh`。
 
 ---
 
 ## 手机端 UI 适配
 
-DSH 的 Web UI 默认只绑 `127.0.0.1`；0.3.0 可用 `serve --host <具体网卡IP>`（或菜单选项 3）供手机/局域网访问，
-并自动打印访问地址。手机窄屏下设置面板易出现布局问题（左栏过宽、文本竖排、
+DSH 的 Web UI 默认只绑 `127.0.0.1`；0.3.0 可用 `dsh-launcher start --host <具体网卡IP>`
+供局域网访问，并自动打印访问地址。手机窄屏下设置面板易出现布局问题（左栏过宽、文本竖排、
 卡片被截半），仓库提供**本地可编辑**的适配方案（`mobile/`），三种注入方式：
 
 | 方式 | 适用 | 操作 |
@@ -215,21 +253,21 @@ DSH 的 Web UI 默认只绑 `127.0.0.1`；0.3.0 可用 `serve --host <具体网�
 
 ## 卸载
 
-卸载器就是部署脚本本身（`dsh-termux-deploy.sh`），执行 `uninstall` 子命令。按你脚本所在位置选一条：
+最简单：`dsh` → 菜单选 `6 卸载` → 输入 `y`。会停掉全部 DSH 进程，并删除 DSH 本体、`dsh-termux`、
+`dsh-launcher`、`~/.dsh-termux`、`~/.dsh`（含工作区/会话/凭据/插件），还原 `.npmrc` 备份并清理
+`~/.bashrc` 中本仓库写入的行。⚠ 删除前请先导出 `~/.dsh/workspace` 里需要保留的文件。
+
+想保留 `~/.dsh` 数据只卸程序，手动执行：
 
 ```sh
-# ① 脚本在本地仓库（clone 源码后）
-bash ~/storage/dsh-src/dsh-termux-deploy.sh uninstall
-
-# ② 没保留脚本，用 Gitee 重新下载一份来卸载
-curl -fsSL https://gitee.com/Zyudgitee/Deepseek-harness-termux/raw/main/dsh-termux-deploy.sh -o ~/dsh-termux-deploy.sh \
-  && bash ~/dsh-termux-deploy.sh uninstall
-
-# ③ 已装 dshmenu 菜单：直接选「6 完全卸载」
-dshmenu
+dsh-launcher kill-all
+npm uninstall -g @deepseek-ai/dsh
+rm -f "$PREFIX/bin/dsh-termux" "$PREFIX/bin/dsh-launcher"
+rm -rf ~/.dsh-termux
+sed -i '/dshrc\.sh/d;/# dsh-termux shell 集成/d' ~/.bashrc
 ```
 
-`uninstall` 删除程序本体并还原 `.npmrc`，但 **保留 `~/.dsh`**（会话/凭据）。要彻底删干净，追加：`rm -rf ~/.dsh`。
+旧版 `dsh-termux-deploy.sh uninstall` 仍保留给旧安装方式使用，与 `dsh0.3` 安装互不影响。
 
 ---
 
