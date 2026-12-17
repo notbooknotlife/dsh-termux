@@ -10,6 +10,7 @@ DSH 官方假设普通 Linux；Termux 没有传统 root、缺 node-gyp、Android
 
 ```
 dsh-termux/
+├─ bootstrap.sh         # 一条命令引导器（装 git → 拉仓库 → 调安装器）
 ├─ dsh0.3/
 │  ├─ install.sh        # 9 步安装器
 │  ├─ launcher.sh       # 启动器 / 控制菜单（支持子命令）
@@ -29,23 +30,35 @@ dsh-termux/
 # ① 更新软件源
 pkg update -y && pkg upgrade -y
 
-# ② 获取仓库（放家目录，不要放 /sdcard 或 ~/storage）
-pkg install -y git
-git clone https://github.com/notbooknotlife/dsh-termux.git ~/dsh-termux
-cd ~/dsh-termux
-
-# ③ 一键安装（约 5~20 分钟，保持 Termux 前台、别锁屏）
+# ② 一条命令安装（约 5~20 分钟，保持 Termux 前台、别锁屏）
+#    引导器会：确保 git → 克隆仓库到 ~/dsh-termux → 执行 9 步安装器（含 pkg 工具链）
 termux-wake-lock
-bash dsh0.3/install.sh
+curl -fsSL https://raw.githubusercontent.com/notbooknotlife/dsh-termux/main/bootstrap.sh | bash
 termux-wake-unlock
 
-# ④ 让 dsh 命令生效
-source ~/.bashrc
+# ③ 让 dsh 命令生效
+source ~/.bashrc   # 或重开一个 Termux 会话
 
-# ⑤ 打开控制菜单（安装器末尾已自动后台启动并打印过入口地址）
+# ④ 打开控制菜单（安装器末尾已自动后台启动并打印过入口地址）
 dsh
 ```
 
+`raw.githubusercontent.com` 连不上时，任选一条替换第 ② 步的命令：
+
+```sh
+# 镜像 1：jsDelivr CDN
+curl -fsSL https://fastly.jsdelivr.net/gh/notbooknotlife/dsh-termux@main/bootstrap.sh | bash
+
+# 镜像 2：先下载再执行（可检查脚本内容）
+curl -fsSL https://raw.githubusercontent.com/notbooknotlife/dsh-termux/main/bootstrap.sh -o ~/bootstrap.sh && bash ~/bootstrap.sh
+
+# 手动方式：自己拉仓库再装（与引导器等价）
+pkg install -y git
+git clone https://github.com/notbooknotlife/dsh-termux.git ~/dsh-termux
+cd ~/dsh-termux && bash dsh0.3/install.sh
+```
+
+引导器也接受参数并透传给安装器，例如 `bash ~/bootstrap.sh --no-start`、`--version 0.3.0-rc.3`；仓库已存在时只做 `git pull --ff-only`，有本地改动不会被覆盖。
 零基础用户的逐条说明、报错对照表见 [`dsh0.3/新手命令合集.md`](dsh0.3/新手命令合集.md)。
 
 ## 安装器做了什么（`dsh0.3/install.sh`）
