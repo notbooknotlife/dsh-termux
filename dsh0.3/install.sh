@@ -3,7 +3,7 @@
 # dsh0.3/install.sh
 # Termux 上安装官方 DeepSeek Harness 0.3.x 的「薄移植层」安装器
 #
-# 设计原则（与旧版 dsh-termux-deploy.sh 的区别）：
+# 设计原则：
 #   1. 官方包树交给 npm 原样安装（-g + 精确版本），不改 @deepseek-ai/* 内部代码
 #   2. 唯一需要替换的包内文件是 node-addon-require-builtin/lib/index.js
 #      （它没有 Android/bionic 预编译，而 0.3.0 profile 启动必经）
